@@ -1,0 +1,966 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CAD Masam</title>
+<style>
+  html,body{margin:0;height:100%;background:#1b1f26;overflow:hidden;font-family:'Segoe UI',system-ui,sans-serif}
+  canvas.gl{position:fixed;inset:0;display:block}
+  #ui{position:fixed;left:12px;top:12px;touch-action:none;border-radius:10px;box-shadow:0 10px 36px #000a;cursor:default}
+  #showui{position:fixed;left:12px;top:12px;display:none;padding:8px 14px;font-size:15px;border:0;border-radius:6px;background:#2a303a;color:#e8ecf2;cursor:pointer}
+  #file{display:none}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/occt-import-js.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<input type="file" id="file" accept=".step,.stp">
+<button id="showui">Paneli göster (H)</button>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* =====================================================================
+   Ayarlar ve durum
+   ===================================================================== */
+const W = 1100, H = 700, K = 1.5;          // panel mantıksal boyutu ve doku çarpanı
+const PANEL_W = 0.9;                        // VR'da panel genişliği (metre)
+const C = { bg:'#20252d', panel:'#2a303a', panel2:'#343c49', line:'#414b5b', text:'#e9edf3',
+            dim:'#9aa7b9', accent:'#3b8eea', accentD:'#255d9e', warn:'#f0a92e', ok:'#4cc38a', title:'#15314d' };
+
+const load = (k, d) => { try { const v = localStorage.getItem('cad_' + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem('cad_' + k, JSON.stringify(v)); } catch {} };
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+const S = {
+  libTab: 'sunucu', treeScroll: 0, libScroll: 0, treeMax: 0, libMax: 0, tab: 'dosya',
+  separate: false, wire: false, ghost: false, showPlanes: false,
+  snapTable: load('snapTable', true), snapWall: load('snapWall', true), snapDist: load('snapDist', 0.05),
+  status: 'Bir model aç ya da kütüphaneden seç.', fileName: '',
+  remote: { state: 'loading', items: [], error: '' }, history: [],
+  inXR: false, xrOK: false, planeInfo: null
+};
+let dirty = true;
+const setStatus = t => { S.status = t; dirty = true; };
+
+/* =====================================================================
+   Sahne
+   ===================================================================== */
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x1b1f26, 1);
+renderer.xr.enabled = true;
+renderer.domElement.className = 'gl';
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.01, 50);
+camera.position.set(0, 0.25, 0.6);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(1, 2, 1);
+scene.add(sun);
+const grid = new THREE.GridHelper(1, 20, 0x44505f, 0x2c343f);
+scene.add(grid);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+const model = new THREE.Group();
+scene.add(model);
+let parts = [], selected = null;
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  layoutDOM();
+});
+
+/* =====================================================================
+   STEP okuma
+   ===================================================================== */
+let occtPromise;
+async function loadStep(buffer, name, source) {
+  setStatus('Model okunuyor, bekle...');
+  try {
+    occtPromise ??= occtimportjs({ locateFile: f => 'https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/' + f });
+    const occt = await occtPromise;
+    const result = occt.ReadStepFile(new Uint8Array(buffer), { linearUnit: 'meter' });
+    if (!result.success || !result.meshes.length) throw new Error('dosya okunamadı');
+    build(result.meshes);
+    S.fileName = name;
+    setStatus(`${name}: ${parts.length} parça yüklendi.`);
+    await remember({ key: source + ':' + name, name, source, size: buffer.byteLength, opened: Date.now(), data: buffer });
+  } catch (e) {
+    setStatus('Hata: ' + (e.message || e));
+  }
+}
+
+function build(meshes) {
+  parts.forEach(p => { p.removeFromParent(); p.geometry.dispose(); p.material.dispose(); });
+  parts = []; selected = null; S.treeScroll = 0;
+  model.position.set(0, 0, 0); model.quaternion.identity(); model.scale.set(1, 1, 1);
+
+  meshes.forEach((m, i) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(m.attributes.position.array, 3));
+    if (m.attributes.normal) g.setAttribute('normal', new THREE.Float32BufferAttribute(m.attributes.normal.array, 3));
+    g.setIndex(m.index.array);
+    if (!m.attributes.normal) g.computeVertexNormals();
+    const color = m.color ? new THREE.Color().setRGB(...m.color, THREE.SRGBColorSpace) : new THREE.Color(0xaab4c0);
+    const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, roughness: 0.5, metalness: 0.2, side: THREE.DoubleSide }));
+    mesh.userData.name = (m.name && String(m.name).trim()) || 'Parça';
+    parts.push(mesh);
+  });
+  // Aynı adlı parçaları numaralandır: "SOLID 1", "SOLID 2" ...
+  const counts = {}, seen = {};
+  parts.forEach(p => counts[p.userData.name] = (counts[p.userData.name] || 0) + 1);
+  parts.forEach(p => { const n = p.userData.name; if (counts[n] > 1) p.userData.name = n + ' ' + (seen[n] = (seen[n] || 0) + 1); });
+
+  const box = new THREE.Box3();
+  parts.forEach(p => { p.geometry.computeBoundingBox(); box.union(p.geometry.boundingBox); });
+  const mid = box.getCenter(new THREE.Vector3());
+  const offset = new THREE.Vector3(-mid.x, -box.min.y, -mid.z);
+  for (const p of parts) {
+    p.geometry.translate(offset.x, offset.y, offset.z);
+    p.geometry.computeBoundingBox();
+    const c = p.geometry.boundingBox.getCenter(new THREE.Vector3());
+    p.geometry.translate(-c.x, -c.y, -c.z);
+    p.geometry.computeBoundingBox();
+    p.position.copy(c);
+    p.userData.home = c.clone();
+    model.add(p);
+  }
+  applyLook();
+  const size = box.getSize(new THREE.Vector3()).length();
+  camera.position.set(0, size * 0.7, size * 1.4);
+  camera.near = Math.max(size / 100, 0.001);
+  camera.far = Math.max(50, size * 50);
+  camera.updateProjectionMatrix();
+  controls.target.set(0, size * 0.2, 0);
+  controls.update();
+  grid.scale.setScalar(Math.max(size * 2, 0.2));
+}
+
+function applyLook() {
+  for (const p of parts) {
+    const m = p.material;
+    m.wireframe = S.wire; m.transparent = S.ghost; m.opacity = S.ghost ? 0.35 : 1; m.depthWrite = !S.ghost;
+    m.needsUpdate = true;
+  }
+}
+
+function select(p) {
+  selected?.material.emissive.set(0x000000);
+  selected = p;
+  selected?.material.emissive.set(0x113355);
+  dirty = true;
+}
+
+/* =====================================================================
+   Kütüphane: sunucu klasörü (GitHub) ve geçmiş (tarayıcı deposu)
+   ===================================================================== */
+const idb = (() => {
+  let dbp;
+  const open = () => dbp ??= new Promise((res, rej) => {
+    const r = indexedDB.open('cadmasam', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('models', { keyPath: 'key' });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('models', mode);
+      const req = fn(t.objectStore('models'));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return { all: () => tx('readonly', s => s.getAll()), put: v => tx('readwrite', s => s.put(v)),
+           del: k => tx('readwrite', s => s.delete(k)), clear: () => tx('readwrite', s => s.clear()) };
+})();
+
+async function refreshHistory() {
+  try { S.history = ((await idb.all()) || []).sort((a, b) => b.opened - a.opened); }
+  catch { /* depolama kapalı olabilir */ }
+  dirty = true;
+}
+async function remember(entry) {
+  try {
+    await idb.put(entry);
+    const all = ((await idb.all()) || []).sort((a, b) => b.opened - a.opened);
+    for (const old of all.slice(12)) await idb.del(old.key);
+  } catch {}
+  await refreshHistory();
+}
+async function clearHistory() {
+  try { await idb.clear(); } catch {}
+  S.history = []; setStatus('Geçmiş silindi.');
+}
+
+function githubInfo() {
+  const q = new URLSearchParams(location.search).get('gh');
+  if (q && q.includes('/')) { const [owner, repo] = q.split('/'); return { owner, repo, path: 'models' }; }
+  if (location.hostname.endsWith('.github.io')) {
+    const owner = location.hostname.split('.')[0];
+    const repo = location.pathname.split('/')[1] || owner + '.github.io';
+    return { owner, repo, path: 'models' };
+  }
+  return null;
+}
+
+async function loadRemote() {
+  const gh = githubInfo();
+  if (!gh) { S.remote = { state: 'nogh', items: [], error: '' }; dirty = true; return; }
+  S.remote = { state: 'loading', items: [], error: '' }; dirty = true;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${gh.owner}/${gh.repo}/contents/${gh.path}`);
+    if (r.status === 404) { S.remote = { state: 'empty', items: [], error: '' }; dirty = true; return; }
+    if (!r.ok) throw new Error('GitHub ' + r.status);
+    const list = (await r.json()).filter(f => f.type === 'file' && /\.(step|stp)$/i.test(f.name))
+      .map(f => ({ name: f.name, size: f.size }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'tr', { numeric: true }));
+    S.remote = { state: list.length ? 'ok' : 'empty', items: list, error: '' };
+  } catch (e) {
+    S.remote = { state: 'error', items: [], error: String(e.message || e) };
+  }
+  dirty = true;
+}
+
+async function openRemote(name) {
+  setStatus('İndiriliyor: ' + name);
+  let buf;
+  try {
+    const r = await fetch('models/' + encodeURIComponent(name) + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    buf = await r.arrayBuffer();
+  } catch {
+    const cached = S.history.find(h => h.key === 'remote:' + name);
+    if (!cached) { setStatus('İndirilemedi: ' + name); return; }
+    buf = cached.data; setStatus('Bağlantı yok, kayıtlı kopya açılıyor...');
+  }
+  await loadStep(buf, name, 'remote');
+}
+const openEntry = e => e.data && e.source === 'local' ? loadStep(e.data, e.name, 'local') : openRemote(e.name);
+const openLast = () => S.history[0] ? openEntry(S.history[0]) : setStatus('Geçmiş boş.');
+
+const fileInput = document.getElementById('file');
+fileInput.onchange = async e => {
+  const f = e.target.files[0];
+  if (f) loadStep(await f.arrayBuffer(), f.name, 'local');
+  fileInput.value = '';
+};
+
+/* =====================================================================
+   Parça işlemleri
+   ===================================================================== */
+const A = {
+  hideSel() { if (!selected) return setStatus('Önce bir parça seç.'); selected.visible = false; dirty = true; },
+  isolate() { if (!selected) return setStatus('Önce bir parça seç.'); parts.forEach(p => p.visible = p === selected); dirty = true; },
+  showAll() { parts.forEach(p => p.visible = true); dirty = true; },
+  reset() {
+    for (const p of parts) { model.add(p); p.position.copy(p.userData.home); p.quaternion.identity(); p.scale.set(1, 1, 1); p.visible = true; }
+    dirty = true;
+  },
+  unwear() {
+    let n = 0;
+    sides.forEach(s => [...s.wrist.children].forEach(c => { scene.attach(c); n++; }));
+    setStatus(n ? 'Eldeki parçalar çıkarıldı.' : 'Elde parça yok.');
+  },
+  rescale(f) { model.scale.multiplyScalar(f); parts.forEach(p => { if (p.parent !== model) p.scale.multiplyScalar(f); }); dirty = true; },
+  scale1() { model.scale.set(1, 1, 1); parts.forEach(p => { if (p.parent !== model) p.scale.set(1, 1, 1); }); dirty = true; },
+  wire() { S.wire = !S.wire; applyLook(); dirty = true; },
+  ghost() { S.ghost = !S.ghost; applyLook(); dirty = true; },
+  table() { S.snapTable = !S.snapTable; save('snapTable', S.snapTable); dirty = true; },
+  wall() { S.snapWall = !S.snapWall; save('snapWall', S.snapWall); dirty = true; },
+  dist() { const o = [0.03, 0.05, 0.08, 0.12]; S.snapDist = o[(o.indexOf(S.snapDist) + 1) % o.length]; save('snapDist', S.snapDist); dirty = true; },
+  planes() { S.showPlanes = !S.showPlanes; dirty = true; }
+};
+const where = p => p.parent === model ? 'bütün' : sides.some(s => p.parent === s.wrist) ? 'elde' : 'ayrık';
+
+/* =====================================================================
+   Yüzey algılama ve yapışma (Quest oda taraması)
+   ===================================================================== */
+const planes = [];
+const planeViz = new Map();
+function updatePlanes(frame) {
+  const set = frame.detectedPlanes;
+  planes.length = 0;
+  if (!set) { S.planeInfo = null; return; }
+  const ref = renderer.xr.getReferenceSpace();
+  const head = headPose().pos;
+  const seen = new Set();
+  let h = 0, v = 0;
+  for (const pl of set) {
+    const pose = frame.getPose(pl.planeSpace, ref);
+    if (!pose) continue;
+    const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
+    const origin = new THREE.Vector3().setFromMatrixPosition(m);
+    const normal = new THREE.Vector3(m.elements[4], m.elements[5], m.elements[6]).normalize();
+    const hor = pl.orientation === 'horizontal';
+    if (hor) {
+      if (pl.semanticLabel === 'ceiling' || origin.y > head.y) continue;   // tavan sayılmaz
+      if (normal.y < 0) normal.negate();
+    } else if (normal.dot(head.clone().sub(origin)) < 0) normal.negate();
+    hor ? h++ : v++;
+    const poly = Array.from(pl.polygon || [], p => [p.x, p.z]);
+    planes.push({ origin, normal, hor, poly, inv: m.clone().invert(), label: pl.semanticLabel || '' });
+    seen.add(pl);
+    if (S.showPlanes) vizPlane(pl, m, poly, hor);
+  }
+  for (const [pl, o] of planeViz) if (!seen.has(pl) || !S.showPlanes) { scene.remove(o.mesh); o.mesh.geometry.dispose(); planeViz.delete(pl); }
+  S.planeInfo = { h, v };
+}
+function vizPlane(pl, m, poly, hor) {
+  let o = planeViz.get(pl);
+  if (!o || o.t !== pl.lastChangedTime) {
+    if (o) { scene.remove(o.mesh); o.mesh.geometry.dispose(); }
+    const shape = new THREE.Shape(poly.map(p => new THREE.Vector2(p[0], p[1])));
+    const geo = new THREE.ShapeGeometry(shape); geo.rotateX(Math.PI / 2);
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: hor ? 0x35d0a0 : 0xf0a92e, transparent: true, opacity: 0.25, side: THREE.DoubleSide, depthWrite: false }));
+    mesh.matrixAutoUpdate = false;
+    scene.add(mesh);
+    o = { mesh, t: pl.lastChangedTime }; planeViz.set(pl, o);
+  }
+  o.mesh.matrix.copy(m);
+  o.mesh.matrixWorldNeedsUpdate = true;
+}
+
+function forWorldVerts(obj, cb) {
+  obj.updateMatrixWorld(true);
+  const v = new THREE.Vector3();
+  obj.traverse(o => {
+    if (!o.isMesh || !o.visible) return;
+    const pos = o.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld); cb(v); }
+  });
+}
+function trySnap(obj) {
+  if (!planes.length || (!S.snapTable && !S.snapWall)) return null;
+  let best = null;
+  for (const pl of planes) {
+    if (pl.hor ? !S.snapTable : !S.snapWall) continue;
+    const o = pl.origin, n = pl.normal;
+    let minD = Infinity; const low = new THREE.Vector3();
+    forWorldVerts(obj, v => {
+      const d = (v.x - o.x) * n.x + (v.y - o.y) * n.y + (v.z - o.z) * n.z;
+      if (d < minD) { minD = d; low.copy(v); }
+    });
+    if (!isFinite(minD) || Math.abs(minD) > S.snapDist) continue;
+    const l = low.applyMatrix4(pl.inv);
+    let ok = pl.poly.length === 0;
+    if (!ok) {
+      const xs = pl.poly.map(p => p[0]), zs = pl.poly.map(p => p[1]), mg = 0.1;
+      ok = l.x >= Math.min(...xs) - mg && l.x <= Math.max(...xs) + mg && l.z >= Math.min(...zs) - mg && l.z <= Math.max(...zs) + mg;
+    }
+    if (ok && (!best || Math.abs(minD) < Math.abs(best.minD))) best = { pl, minD };
+  }
+  if (!best) return null;
+  obj.position.addScaledVector(best.pl.normal, -best.minD);
+  return best.pl.hor ? 'yüzeye' : 'duvara';
+}
+
+/* =====================================================================
+   Panel: SolidWorks tarzı arayüz (tek tuval; PC'de ekranda, VR'da dokuda)
+   ===================================================================== */
+const uiCanvas = document.createElement('canvas');
+uiCanvas.id = 'ui'; uiCanvas.width = W * K; uiCanvas.height = H * K;
+document.body.appendChild(uiCanvas);
+const g = uiCanvas.getContext('2d');
+const uiTex = new THREE.CanvasTexture(uiCanvas);
+uiTex.colorSpace = THREE.SRGBColorSpace; uiTex.anisotropy = 8;
+
+let regions = [];
+const ptrs = new Map();
+
+const rr = (x, y, w, h, r, fill, stroke) => {
+  g.beginPath(); g.roundRect(x, y, w, h, r);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = 1; g.stroke(); }
+};
+function txt(s, x, y, o = {}) {
+  const { size = 16, color = C.text, align = 'left', weight = '400', max } = o;
+  g.font = `${weight} ${size}px 'Segoe UI',system-ui,sans-serif`;
+  g.fillStyle = color; g.textAlign = align; g.textBaseline = 'middle';
+  s = String(s);
+  if (max && g.measureText(s).width > max) {
+    while (s.length > 1 && g.measureText(s + '…').width > max) s = s.slice(0, -1);
+    s += '…';
+  }
+  g.fillText(s, x, y);
+}
+function reg(x, y, w, h, o, clip) {
+  if (clip) {
+    const x1 = Math.max(x, clip[0]), y1 = Math.max(y, clip[1]);
+    const x2 = Math.min(x + w, clip[0] + clip[2]), y2 = Math.min(y + h, clip[1] + clip[3]);
+    if (x2 <= x1 || y2 <= y1) return;
+    x = x1; y = y1; w = x2 - x1; h = y2 - y1;
+  }
+  regions.push({ x, y, w, h, key: `${x | 0},${y | 0},${w | 0},${h | 0}`, ...o });
+}
+const hov = (x, y, w, h) => { for (const p of ptrs.values()) if (p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h) return true; return false; };
+
+/* --- simgeler (28x28 ızgara) --- */
+const P = (...pts) => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); };
+const box = (x, y, s, d) => { g.strokeRect(x, y + d, s, s); P([x, y + d], [x + d, y], [x + s + d, y], [x + s, y + d]); g.stroke(); P([x + s, y + s + d], [x + s + d, y + s], [x + s + d, y]); g.stroke(); };
+const ICON = {
+  folder() { P([3, 7], [11, 7], [13, 10], [25, 10], [25, 23], [3, 23]); g.closePath(); g.stroke(); },
+  refresh() { g.beginPath(); g.arc(14, 14, 8, 0.6, 5.3); g.stroke(); P([20, 2], [21, 9], [14, 8]); g.fill(); },
+  clock() { g.beginPath(); g.arc(14, 14, 10, 0, 7); g.stroke(); P([14, 8], [14, 14], [19, 16]); g.stroke(); },
+  trash() { P([6, 8], [22, 8]); g.stroke(); g.strokeRect(8, 8, 12, 15); P([11, 8], [11, 4], [17, 4], [17, 8]); g.stroke(); },
+  wire() { box(5, 8, 13, 5); },
+  ghost() { g.setLineDash([3, 3]); box(5, 8, 13, 5); g.setLineDash([]); },
+  plus() { P([14, 6], [14, 22]); g.stroke(); P([6, 14], [22, 14]); g.stroke(); },
+  minus() { P([6, 14], [22, 14]); g.stroke(); },
+  one() { g.font = "700 15px 'Segoe UI',system-ui,sans-serif"; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('1:1', 14, 14); },
+  front() { g.beginPath(); g.arc(14, 14, 7, 0, 7); g.stroke(); P([14, 2], [14, 8]); g.stroke(); P([14, 20], [14, 26]); g.stroke(); P([2, 14], [8, 14]); g.stroke(); P([20, 14], [26, 14]); g.stroke(); },
+  whole() { g.globalAlpha = 0.35; g.fillRect(5, 13, 13, 13); g.globalAlpha = 1; box(5, 8, 13, 5); },
+  parts() { g.strokeRect(3, 14, 9, 9); g.strokeRect(16, 14, 9, 9); g.strokeRect(9, 3, 9, 9); },
+  hide() { g.beginPath(); g.ellipse(14, 14, 11, 6, 0, 0, 7); g.stroke(); g.beginPath(); g.arc(14, 14, 3, 0, 7); g.fill(); P([4, 24], [24, 4]); g.stroke(); },
+  show() { g.beginPath(); g.ellipse(14, 14, 11, 6, 0, 0, 7); g.stroke(); g.beginPath(); g.arc(14, 14, 3, 0, 7); g.fill(); },
+  merge() { P([3, 14], [11, 14]); g.stroke(); P([25, 14], [17, 14]); g.stroke(); P([8, 10], [12, 14], [8, 18]); g.stroke(); P([20, 10], [16, 14], [20, 18]); g.stroke(); },
+  unwear() { g.strokeRect(6, 14, 16, 10); P([14, 12], [14, 3]); g.stroke(); P([9, 7], [14, 2], [19, 7]); g.stroke(); },
+  isolate() { g.setLineDash([3, 3]); g.strokeRect(3, 3, 22, 22); g.setLineDash([]); g.fillRect(9, 9, 10, 10); },
+  table() { P([2, 22], [26, 22]); g.stroke(); box(7, 6, 10, 4); P([8, 25], [8, 22]); g.stroke(); P([20, 25], [20, 22]); g.stroke(); },
+  wall() { g.fillRect(22, 2, 3, 24); box(5, 8, 12, 4); },
+  ruler() { g.strokeRect(2, 9, 24, 10); for (let x = 6; x < 26; x += 4) { P([x, 9], [x, x % 8 === 2 ? 15 : 13]); g.stroke(); } },
+  planes() { P([4, 20], [10, 8], [24, 8], [18, 20]); g.closePath(); g.stroke(); P([7, 14], [21, 14]); g.stroke(); P([14, 8], [11, 20]); g.stroke(); },
+  vr() { rr(2, 8, 24, 13, 5, null, g.strokeStyle); g.stroke(); g.beginPath(); g.arc(9, 14, 2.5, 0, 7); g.arc(19, 14, 2.5, 0, 7); g.fill(); },
+  cube() { box(5, 8, 13, 5); },
+  tree() { P([5, 5], [5, 22], [10, 22]); g.stroke(); P([5, 13], [10, 13]); g.stroke(); g.strokeRect(12, 8, 11, 10); },
+  file() { P([6, 3], [16, 3], [22, 9], [22, 25], [6, 25]); g.closePath(); g.stroke(); P([16, 3], [16, 9], [22, 9]); g.stroke(); },
+  open() { P([14, 3], [14, 18]); g.stroke(); P([8, 12], [14, 18], [20, 12]); g.stroke(); P([4, 22], [24, 22]); g.stroke(); }
+};
+function drawIcon(n, x, y, s, col) {
+  g.save(); g.translate(x, y); g.scale(s / 28, s / 28);
+  g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 2; g.lineCap = 'round'; g.lineJoin = 'round';
+  ICON[n]?.(); g.restore();
+}
+
+/* --- ana çizim --- */
+function draw() {
+  regions = [];
+  g.setTransform(K, 0, 0, K, 0, 0);
+  g.clearRect(0, 0, W, H);
+  rr(0, 0, W, H, 10, C.bg);
+  drawTitle(); drawTabs(); drawRibbon(); drawTree(); drawProps(); drawLib(); drawStatus();
+  uiTex.needsUpdate = true;
+}
+
+function drawTitle() {
+  rr(0, 0, W, 36, [10, 10, 0, 0], C.title);
+  reg(0, 0, W, 36, { drag: 'panel', tip: 'Paneli taşımak için tut ve sürükle' });
+  drawIcon('cube', 10, 5, 26, C.accent);
+  txt('CAD Masam', 44, 18, { size: 17, weight: '600' });
+  txt(S.fileName || 'Model yüklenmedi', W / 2, 18, { size: 15, color: C.dim, align: 'center', max: 400 });
+  const bw = 220, bx = W - bw - 8, label = S.inXR ? 'Karma gerçeklikten çık' : 'Karma gerçekliğe gir';
+  const dis = !S.xrOK && !S.inXR, h = hov(bx, 4, bw, 28);
+  rr(bx, 4, bw, 28, 5, dis ? '#2d3a4a' : h ? '#4aa0ff' : C.accent);
+  drawIcon('vr', bx + 8, 5, 26, dis ? C.dim : '#fff');
+  txt(label, bx + 40, 18, { size: 14, weight: '600', color: dis ? C.dim : '#fff', max: bw - 46 });
+  reg(bx, 4, bw, 28, { click: dis ? null : toggleXR, tip: dis ? 'Bu tarayıcı karma gerçekliği desteklemiyor (Quest tarayıcısında aç)' : 'Karma gerçekliğe gir / çık' });
+}
+
+function drawTabs() {
+  const tabs = [['dosya', 'Dosya'], ['gorunum', 'Görünüm'], ['montaj', 'Montaj'], ['ayarlar', 'Ayarlar']];
+  let x = 8;
+  for (const [id, label] of tabs) {
+    const on = S.tab === id, w = 118, h = hov(x, 38, w, 28);
+    rr(x, 38, w, 28, [6, 6, 0, 0], on ? C.panel : h ? C.panel2 : null);
+    if (on) { g.fillStyle = C.accent; g.fillRect(x, 38, w, 3); }
+    txt(label, x + w / 2, 54, { size: 15, align: 'center', weight: on ? '600' : '400', color: on ? C.text : C.dim });
+    reg(x, 38, w, 28, { click: () => { S.tab = id; dirty = true; } });
+    x += w + 2;
+  }
+}
+
+function ribbonGroups() {
+  const pct = Math.round(model.scale.x * 100);
+  const cm = Math.round(S.snapDist * 100);
+  switch (S.tab) {
+    case 'dosya': return [
+      ['Aç', [
+        { l: 'Dosya aç', i: 'open', dis: S.inXR, click: () => fileInput.click(), tip: S.inXR ? 'Dosya seçmek için PC ekranında aç; VR içinde kütüphaneyi kullan' : 'Bilgisayardan .step dosyası seç' },
+        { l: 'Yenile', i: 'refresh', click: loadRemote, tip: 'Sabit klasörü yeniden listele' }]],
+      ['Geçmiş', [
+        { l: 'Son model', i: 'clock', click: openLast, tip: 'En son açılan modeli aç' },
+        { l: 'Geçmişi sil', i: 'trash', click: clearHistory, tip: 'Bu cihazdaki geçmişi temizle' }]]];
+    case 'gorunum': return [
+      ['Ekran', [
+        { l: 'Tel kafes', i: 'wire', on: S.wire, click: A.wire, tip: 'Sadece kenar çizgilerini göster' },
+        { l: 'Şeffaf', i: 'ghost', on: S.ghost, click: A.ghost, tip: 'Modeli yarı saydam yap' }]],
+      ['Ölçek', [
+        { l: 'Büyüt', i: 'plus', click: () => A.rescale(1.25), tip: 'Modeli %25 büyüt' },
+        { l: 'Küçült', i: 'minus', click: () => A.rescale(0.8), tip: 'Modeli küçült' },
+        { l: 'Gerçek ölçü', i: 'one', sub: '%' + pct, click: A.scale1, tip: 'Gerçek boyuta (1:1) dön' }]],
+      ['Konum', [
+        { l: 'Önüme getir', i: 'front', dis: !S.inXR, click: bringToFront, tip: 'Modeli ve paneli önüne getir' }]]];
+    case 'montaj': return [
+      ['Mod', [
+        { l: S.separate ? 'Parça modu' : 'Bütün modu', i: S.separate ? 'parts' : 'whole', on: S.separate, click: () => { S.separate = !S.separate; dirty = true; },
+          tip: 'Bütün: model tek parça taşınır. Parça: tuttuğun parça ayrılır' }]],
+      ['Parça', [
+        { l: 'Gizle', i: 'hide', click: A.hideSel, tip: 'Seçili parçayı gizle' },
+        { l: 'İzole et', i: 'isolate', click: A.isolate, tip: 'Seçili parça dışındakileri gizle' },
+        { l: 'Tümünü göster', i: 'show', click: A.showAll, tip: 'Gizlenen parçaları geri getir' }]],
+      ['Montaj', [
+        { l: 'Birleştir', i: 'merge', click: A.reset, tip: 'Tüm parçaları eski yerine koy' },
+        { l: 'Elden çıkar', i: 'unwear', click: A.unwear, tip: 'Ele takılı parçaları bırak' }]]];
+    default: return [
+      ['Yüzeye yapış', [
+        { l: 'Masa', i: 'table', on: S.snapTable, click: A.table, tip: 'Masa ve yatay yüzeylere bırakınca otomatik otursun' },
+        { l: 'Duvar', i: 'wall', on: S.snapWall, click: A.wall, tip: 'Duvar ve dikey yüzeylere bırakınca otomatik yapışsın' },
+        { l: 'Mesafe', i: 'ruler', sub: cm + ' cm', click: A.dist, tip: 'Yüzeye ne kadar yaklaşınca yapışsın' }]],
+      ['Algılama', [
+        { l: 'Yüzeyler', i: 'planes', on: S.showPlanes, click: A.planes, tip: 'Algılanan masa ve duvarları renkli göster (VR)' }]]];
+  }
+}
+
+function drawRibbon() {
+  rr(8, 66, W - 16, 100, [0, 6, 6, 6], C.panel, C.line);
+  let x = 16;
+  for (const [cap, items] of ribbonGroups()) {
+    const gx = x;
+    for (const it of items) {
+      const w = 106, y = 72, h = 74, hv = hov(x, y, w, h) && !it.dis;
+      rr(x, y, w, h, 6, it.on ? C.accentD : hv ? C.panel2 : null, it.on ? C.accent : hv ? C.line : null);
+      drawIcon(it.i, x + w / 2 - 15, y + 6, 30, it.dis ? '#667386' : it.on ? '#fff' : C.text);
+      txt(it.l, x + w / 2, y + 48, { size: 13, align: 'center', color: it.dis ? '#667386' : C.text, max: w - 6 });
+      if (it.sub) txt(it.sub, x + w / 2, y + 63, { size: 12, align: 'center', color: C.warn });
+      reg(x, y, w, h, { click: it.dis ? null : it.click, tip: it.tip });
+      x += w + 4;
+    }
+    txt(cap, (gx + x - 4) / 2, 157, { size: 12, align: 'center', color: C.dim });
+    g.fillStyle = C.line; g.fillRect(x + 2, 74, 1, 84);
+    x += 12;
+  }
+}
+
+function drawTree() {
+  const x = 8, y = 172, w = 300, h = H - 172 - 34;
+  rr(x, y, w, h, 6, C.panel, C.line);
+  rr(x, y, w, 30, [6, 6, 0, 0], C.panel2);
+  drawIcon('tree', x + 8, y + 4, 22, C.dim);
+  txt('Özellik ağacı', x + 38, y + 15, { size: 14, weight: '600' });
+  const vy = y + 32, vh = h - 34, rowH = 30;
+  const rows = [null, ...parts];
+  S.treeMax = Math.max(0, rows.length * rowH - vh);
+  S.treeScroll = clamp(S.treeScroll, 0, S.treeMax);
+  const clip = [x, vy, w, vh];
+  g.save(); g.beginPath(); g.rect(...clip); g.clip();
+  rows.forEach((p, i) => {
+    const ry = vy + i * rowH - S.treeScroll;
+    if (ry + rowH < vy || ry > vy + vh) return;
+    if (!p) {
+      rr(x + 4, ry + 2, w - 12, rowH - 4, 4, selected ? null : C.accentD);
+      drawIcon('cube', x + 10, ry + 3, 24, C.accent);
+      txt(`Montaj  (${parts.length} parça)`, x + 40, ry + rowH / 2, { size: 14, weight: '600', max: w - 60 });
+      reg(x, ry, w, rowH, { click: () => select(null), scroll: 'tree' }, clip);
+      return;
+    }
+    const sel = p === selected, hv = hov(x, ry, w - 40, rowH);
+    rr(x + 4, ry + 2, w - 12, rowH - 4, 4, sel ? C.accentD : hv ? C.panel2 : null);
+    drawIcon(p.visible ? 'show' : 'hide', x + 22, ry + 4, 22, p.visible ? C.text : '#6c7788');
+    g.fillStyle = '#' + p.material.color.getHexString(); g.fillRect(x + 50, ry + 10, 10, 10);
+    txt(p.userData.name, x + 68, ry + rowH / 2, { size: 14, color: p.visible ? C.text : '#6c7788', max: w - 150 });
+    const wh = where(p);
+    if (wh !== 'bütün') txt(wh, x + w - 14, ry + rowH / 2, { size: 12, color: wh === 'elde' ? C.ok : C.warn, align: 'right' });
+    reg(x + 20, ry, 30, rowH, { click: () => { p.visible = !p.visible; dirty = true; }, scroll: 'tree', tip: 'Göster / gizle' }, clip);
+    reg(x, ry, w, rowH, { click: () => select(sel ? null : p), scroll: 'tree' }, clip);
+  });
+  g.restore();
+  if (S.treeMax > 0) {
+    const th = Math.max(24, vh * vh / (vh + S.treeMax));
+    rr(x + w - 6, vy + (vh - th) * (S.treeScroll / S.treeMax), 3, th, 2, '#5b6779');
+  }
+  if (!parts.length) txt('Model yüklenince parçalar burada listelenir', x + w / 2, vy + 60, { size: 13, color: C.dim, align: 'center', max: w - 20 });
+}
+
+function drawProps() {
+  const x = 316, y = 172, w = W - 316 - 8, h = 150;
+  rr(x, y, w, h, 6, C.panel, C.line);
+  rr(x, y, w, 30, [6, 6, 0, 0], C.panel2);
+  txt('Seçili parça', x + 12, y + 15, { size: 14, weight: '600' });
+  const row = (i, k, v, col) => { txt(k, x + 14, y + 48 + i * 24, { size: 14, color: C.dim }); txt(v, x + 130, y + 48 + i * 24, { size: 14, color: col || C.text, max: w - 150 }); };
+  if (selected) {
+    const b = selected.geometry.boundingBox.getSize(new THREE.Vector3());
+    row(0, 'Ad', selected.userData.name);
+    row(1, 'Boyut', `${(b.x * 1000).toFixed(1)} × ${(b.y * 1000).toFixed(1)} × ${(b.z * 1000).toFixed(1)} mm`);
+    row(2, 'Üçgen', (selected.geometry.index.count / 3).toLocaleString('tr-TR'));
+    row(3, 'Durum', (selected.visible ? 'görünür' : 'gizli') + ' · ' + where(selected));
+  } else {
+    let tri = 0; parts.forEach(p => tri += p.geometry.index.count / 3);
+    row(0, 'Seçim', 'Parça seçilmedi. Ağaçtan ya da 3B modelden bir parça seç.', C.dim);
+    row(1, 'Parça sayısı', String(parts.length));
+    row(2, 'Üçgen sayısı', tri.toLocaleString('tr-TR'));
+    row(3, 'Ölçek', '%' + Math.round(model.scale.x * 100));
+  }
+}
+
+function drawLib() {
+  const x = 316, y = 330, w = W - 316 - 8, h = H - 330 - 34;
+  rr(x, y, w, h, 6, C.panel, C.line);
+  rr(x, y, w, 40, [6, 6, 0, 0], C.panel2);
+  [['sunucu', 'Sabit klasör'], ['gecmis', 'Geçmiş']].forEach(([id, label], i) => {
+    const bx = x + 8 + i * 150, on = S.libTab === id;
+    rr(bx, y + 6, 142, 30, 5, on ? C.accentD : hov(bx, y + 6, 142, 30) ? C.line : null, on ? C.accent : null);
+    txt(label, bx + 71, y + 21, { size: 15, align: 'center', weight: on ? '600' : '400' });
+    reg(bx, y + 6, 142, 30, { click: () => { S.libTab = id; S.libScroll = 0; dirty = true; } });
+  });
+  const gh = githubInfo();
+  txt(S.libTab === 'sunucu' ? (gh ? `${gh.owner}/${gh.repo}/models` : 'models/') : 'bu cihazda', x + w - 12, y + 21, { size: 12, color: C.dim, align: 'right' });
+
+  const items = S.libTab === 'sunucu' ? S.remote.items : S.history;
+  const vy = y + 44, vh = h - 48, rowH = 46;
+  S.libMax = Math.max(0, items.length * rowH - vh);
+  S.libScroll = clamp(S.libScroll, 0, S.libMax);
+  const clip = [x, vy, w, vh];
+  g.save(); g.beginPath(); g.rect(...clip); g.clip();
+  items.forEach((e, i) => {
+    const ry = vy + i * rowH - S.libScroll;
+    if (ry + rowH < vy || ry > vy + vh) return;
+    const cur = e.name === S.fileName, hv = hov(x, ry, w, rowH);
+    rr(x + 6, ry + 2, w - 18, rowH - 4, 5, cur ? '#1f3f66' : hv ? C.panel2 : null, cur ? C.accent : null);
+    drawIcon('file', x + 14, ry + 9, 26, C.accent);
+    txt(e.name, x + 50, ry + 16, { size: 15, weight: '600', max: w - 250 });
+    const kb = e.size > 1048576 ? (e.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(e.size / 1024)) + ' KB';
+    const when = e.opened ? ' · ' + new Date(e.opened).toLocaleString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    txt(kb + when, x + 50, ry + 34, { size: 12, color: C.dim });
+    if (S.libTab === 'gecmis') txt(e.source === 'remote' ? 'SUNUCU' : 'YEREL', x + w - 100, ry + 23, { size: 11, color: e.source === 'remote' ? C.ok : C.warn, align: 'right', weight: '600' });
+    rr(x + w - 84, ry + 10, 56, 26, 5, cur ? C.ok : C.accent);
+    txt(cur ? 'Açık' : 'Aç', x + w - 56, ry + 23, { size: 14, align: 'center', weight: '600', color: '#fff' });
+    reg(x, ry, w, rowH, { click: () => openEntry(e), scroll: 'lib', tip: e.name + ' dosyasını aç' }, clip);
+  });
+  g.restore();
+  if (!items.length) {
+    let msg;
+    if (S.libTab === 'gecmis') msg = ['Geçmiş boş.', 'Açtığın modeller burada listelenir.'];
+    else if (S.remote.state === 'loading') msg = ['Klasör okunuyor...'];
+    else if (S.remote.state === 'nogh') msg = ['Bu sayfa GitHub Pages üzerinde değil.', 'Sabit klasör için sayfayı GitHub Pages ile yayınla.'];
+    else if (S.remote.state === 'error') msg = ['Klasör okunamadı: ' + S.remote.error, 'Ribbon > Dosya > Yenile ile tekrar dene.'];
+    else msg = ['models klasörü boş.', "GitHub'daki models klasörüne .step dosyası yükle."];
+    msg.forEach((m, i) => txt(m, x + w / 2, vy + 50 + i * 26, { size: 15, color: C.dim, align: 'center', max: w - 40 }));
+  }
+  if (S.libMax > 0) {
+    const th = Math.max(24, vh * vh / (vh + S.libMax));
+    rr(x + w - 7, vy + (vh - th) * (S.libScroll / S.libMax), 3, th, 2, '#5b6779');
+  }
+}
+
+function drawStatus() {
+  rr(0, H - 28, W, 28, [0, 0, 10, 10], C.title);
+  let tip = null;
+  for (const p of ptrs.values()) { const r = hit(p.x, p.y, r => r.tip); if (r) { tip = r.tip; break; } }
+  txt(tip || S.status, 12, H - 14, { size: 14, color: tip ? C.warn : C.text, max: W - 330 });
+  const pi = S.planeInfo;
+  const info = S.inXR ? (pi ? `Algılanan yüzey: ${pi.h} yatay · ${pi.v} dikey` : 'Yüzey algılama kapalı') : 'PC önizleme';
+  txt(info, W - 12, H - 14, { size: 13, color: C.dim, align: 'right' });
+}
+
+/* --- işaretçi mantığı (fare ve VR ışını için ortak) --- */
+function hit(x, y, pred) {
+  for (let i = regions.length - 1; i >= 0; i--) {
+    const r = regions[i];
+    if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h && (pred ? pred(r) : (r.click || r.scroll || r.drag))) return r;
+  }
+  return null;
+}
+function uiMove(id, x, y) {
+  if (x == null) { if (ptrs.delete(id)) dirty = true; return; }
+  let p = ptrs.get(id);
+  if (!p) { p = { hk: '' }; ptrs.set(id, p); }
+  p.x = x; p.y = y;
+  if (p.down) {
+    if (Math.abs(y - p.sy) > 8) p.dragged = true;
+    if (p.dragged && p.scroll) scrollTo(p.scroll, p.base - (y - p.sy));
+  }
+  const r = hit(x, y, r => r.click || r.scroll || r.drag || r.tip);
+  const k = r ? r.key : '';
+  if (k !== p.hk) { p.hk = k; dirty = true; }
+}
+function uiDown(id, x, y) {
+  uiMove(id, x, y);
+  const p = ptrs.get(id), r = hit(x, y);
+  p.down = true; p.sx = x; p.sy = y; p.dragged = false; p.region = r;
+  p.scroll = r?.scroll || null; p.base = p.scroll === 'tree' ? S.treeScroll : S.libScroll;
+}
+function uiUp(id) {
+  const p = ptrs.get(id);
+  if (!p || !p.down) return;
+  p.down = false;
+  if (!p.dragged && p.region?.click) p.region.click();
+  dirty = true;
+}
+function scrollTo(name, v) {
+  if (name === 'tree') S.treeScroll = clamp(v, 0, S.treeMax); else S.libScroll = clamp(v, 0, S.libMax);
+  dirty = true;
+}
+const scrollBy = (name, d) => scrollTo(name, (name === 'tree' ? S.treeScroll : S.libScroll) + d);
+
+/* --- PC'de panel: konum, fare, tuş --- */
+const showBtn = document.getElementById('showui');
+function layoutDOM() {
+  const s = Math.min(1, (innerHeight - 24) / H, innerWidth * 0.62 / W);
+  uiCanvas.style.width = W * s + 'px'; uiCanvas.style.height = H * s + 'px';
+  // Model, panelin kapatmadığı alanın ortasında görünsün
+  if (renderer.xr.isPresenting) return;
+  const px = uiCanvas.style.display === 'none' ? 0 : W * s + 12;
+  if (px > 0) camera.setViewOffset(innerWidth, innerHeight, -px / 2, 0, innerWidth, innerHeight);
+  else camera.clearViewOffset();
+}
+function toLogical(e) { const r = uiCanvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H]; }
+uiCanvas.addEventListener('pointermove', e => uiMove('mouse', ...toLogical(e)));
+uiCanvas.addEventListener('pointerdown', e => { uiCanvas.setPointerCapture(e.pointerId); uiDown('mouse', ...toLogical(e)); });
+uiCanvas.addEventListener('pointerup', e => uiUp('mouse'));
+uiCanvas.addEventListener('pointerleave', e => { if (!ptrs.get('mouse')?.down) uiMove('mouse', null); });
+uiCanvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const [x, y] = toLogical(e), r = hit(x, y, r => r.scroll);
+  if (r) scrollBy(r.scroll, e.deltaY * 0.6);
+}, { passive: false });
+function togglePanel(show) {
+  uiCanvas.style.display = show ? 'block' : 'none';
+  showBtn.style.display = show ? 'none' : 'block';
+  layoutDOM();
+}
+showBtn.onclick = () => togglePanel(true);
+addEventListener('keydown', e => { if (e.key === 'h' || e.key === 'H') togglePanel(uiCanvas.style.display === 'none'); });
+layoutDOM();
+
+/* --- PC'de 3B model üzerinde tıklayıp parça seçme --- */
+let down3 = null;
+renderer.domElement.addEventListener('pointerdown', e => down3 = [e.clientX, e.clientY]);
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!down3 || Math.hypot(e.clientX - down3[0], e.clientY - down3[1]) > 5 || renderer.xr.isPresenting) return;
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+  const h = rc.intersectObjects(parts.filter(p => p.visible), false)[0];
+  select(h ? h.object : null);
+});
+
+/* =====================================================================
+   VR: panel, eller, kumandalar
+   ===================================================================== */
+const panel = new THREE.Mesh(
+  new THREE.PlaneGeometry(PANEL_W, PANEL_W * H / W),
+  new THREE.MeshBasicMaterial({ map: uiTex, transparent: true, side: THREE.DoubleSide, toneMapped: false })
+);
+panel.visible = false;
+scene.add(panel);
+
+function headPose() {
+  const cam = renderer.xr.getCamera();
+  const pos = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const dir = new THREE.Vector3(0, 0, -1).transformDirection(cam.matrixWorld);
+  dir.y = 0; dir.normalize();
+  return { pos, dir };
+}
+function bringToFront() {
+  const { pos, dir } = headPose();
+  model.position.copy(pos).addScaledVector(dir, 0.45);
+  model.position.y -= 0.35;
+  placePanel();
+}
+function placePanel() {
+  const { pos, dir } = headPose();
+  scene.attach(panel);
+  panel.position.copy(pos).addScaledVector(dir, 0.85);
+  panel.position.y = pos.y - 0.05;
+  panel.lookAt(pos.x, pos.y - 0.05, pos.z);
+  dirty = true;
+}
+
+const raycaster = new THREE.Raycaster();
+const dotGeo = new THREE.SphereGeometry(0.006);
+const sides = [0, 1].map(i => {
+  const hand = renderer.xr.getHand(i);
+  const ctrl = renderer.xr.getController(i);
+  const grabber = new THREE.Group();
+  const wrist = new THREE.Group();
+  scene.add(hand, ctrl, grabber, wrist);
+  const tips = [0, 1].map(() => new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0x55ccff })));
+  scene.add(...tips);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), new THREE.LineBasicMaterial({ color: 0x55ccff }));
+  const cursor = new THREE.Mesh(new THREE.SphereGeometry(0.008), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  line.visible = cursor.visible = false;
+  scene.add(line, cursor);
+  const s = { id: 'vr' + i, hand, ctrl, grabber, wrist, tips, line, cursor, src: null, held: null, pinching: false,
+              isHand: false, tracked: false, hit: null, uiDown: false, dragging: false };
+
+  ctrl.addEventListener('connected', e => { s.isHand = !!e.data.hand; s.src = e.data; });
+  ctrl.addEventListener('selectstart', () => {
+    if (s.hit) {
+      const r = hit(s.hit.x, s.hit.y);
+      if (r?.drag === 'panel') { s.dragging = true; ctrl.attach(panel); }
+      else { s.uiDown = true; uiDown(s.id, s.hit.x, s.hit.y); }
+      return;
+    }
+    if (s.isHand) return;
+    grabber.position.setFromMatrixPosition(ctrl.matrixWorld);
+    grabber.quaternion.setFromRotationMatrix(ctrl.matrixWorld);
+    grabber.updateMatrixWorld(true);
+    grab(s, grabber.position);
+  });
+  ctrl.addEventListener('selectend', () => {
+    if (s.dragging) { s.dragging = false; scene.attach(panel); return; }
+    if (s.uiDown) { s.uiDown = false; uiUp(s.id); return; }
+    if (!s.isHand) release(s);
+  });
+  return s;
+});
+
+function grab(s, point) {
+  let best = null, bestDist = 0.04, bestSize = Infinity;
+  const box = new THREE.Box3(), v = new THREE.Vector3();
+  for (const p of parts) {
+    if (!p.visible || p.parent === s.wrist) continue;
+    box.setFromObject(p);
+    const d = box.distanceToPoint(point), size = box.getSize(v).length();
+    if (d < bestDist || (d === bestDist && size < bestSize)) { best = p; bestDist = d; bestSize = size; }
+  }
+  if (!best) return;
+  select(best);
+  const target = (!S.separate && best.parent === model) ? model : best;
+  s.grabber.attach(target);
+  s.held = target;
+}
+
+function release(s) {
+  const obj = s.held;
+  if (!obj) return;
+  s.held = null;
+  if (obj.parent !== s.grabber) return;
+
+  const other = sides.find(o => o !== s && o.tracked);
+  if (other) {
+    const palm = other.hand.joints['middle-finger-metacarpal'].getWorldPosition(new THREE.Vector3());
+    if (new THREE.Box3().setFromObject(obj).distanceToPoint(palm) < 0.04) {
+      if (obj === model) [...model.children].forEach(p => other.wrist.attach(p));
+      else other.wrist.attach(obj);
+      setStatus('Parça ele takıldı.');
+      return;
+    }
+  }
+  scene.attach(obj);
+  const r = trySnap(obj);
+  if (r) setStatus(r === 'yüzeye' ? 'Yüzeye oturdu.' : 'Duvara yapıştı.');
+}
+
+function updateSide(s) {
+  // --- panel ışını ---
+  s.hit = null;
+  if (s.ctrl.visible && panel.visible && !s.dragging) {
+    panel.updateMatrixWorld();
+    const o = new THREE.Vector3().setFromMatrixPosition(s.ctrl.matrixWorld);
+    const d = new THREE.Vector3(0, 0, -1).transformDirection(s.ctrl.matrixWorld);
+    raycaster.set(o, d);
+    const h = raycaster.intersectObject(panel, false)[0];
+    if (h && h.uv) s.hit = { x: h.uv.x * W, y: (1 - h.uv.y) * H, point: h.point, origin: o };
+  }
+  const pid = s.id;
+  if (s.hit) uiMove(pid, s.hit.x, s.hit.y); else if (!s.uiDown) uiMove(pid, null);
+  if (s.hit && s.src?.gamepad) {                       // başparmak çubuğu ile liste kaydırma
+    const ay = s.src.gamepad.axes[3] || 0;
+    const r = hit(s.hit.x, s.hit.y, r => r.scroll);
+    if (r && Math.abs(ay) > 0.2) scrollBy(r.scroll, ay * 14);
+  }
+  const showLine = s.hit && s.ctrl.visible || (!s.isHand && s.ctrl.visible && panel.visible);
+  s.line.visible = !!showLine;
+  s.cursor.visible = !!s.hit;
+  if (showLine) {
+    const o = s.hit ? s.hit.origin : new THREE.Vector3().setFromMatrixPosition(s.ctrl.matrixWorld);
+    const end = s.hit ? s.hit.point : o.clone().add(new THREE.Vector3(0, 0, -0.25).transformDirection(s.ctrl.matrixWorld).multiplyScalar(0.25));
+    s.line.geometry.setFromPoints([o, end]);
+    if (s.hit) s.cursor.position.copy(s.hit.point);
+  }
+
+  // --- el takibi ---
+  const j = s.hand.joints;
+  const thumb = j?.['thumb-tip'], index = j?.['index-finger-tip'], wr = j?.['wrist'];
+  s.tracked = !!(s.isHand && s.hand.visible && thumb && index && wr);
+  s.tips.forEach(t => t.visible = s.tracked);
+
+  if (!s.isHand) {
+    s.grabber.position.setFromMatrixPosition(s.ctrl.matrixWorld);
+    s.grabber.quaternion.setFromRotationMatrix(s.ctrl.matrixWorld);
+    return;
+  }
+  if (!s.tracked) return;
+
+  const a = thumb.getWorldPosition(new THREE.Vector3());
+  const b = index.getWorldPosition(new THREE.Vector3());
+  s.tips[0].position.copy(a); s.tips[1].position.copy(b);
+  wr.getWorldPosition(s.wrist.position);
+  wr.getWorldQuaternion(s.wrist.quaternion);
+  s.grabber.position.copy(a).add(b).multiplyScalar(0.5);
+  wr.getWorldQuaternion(s.grabber.quaternion);
+  s.grabber.updateMatrixWorld(true);
+  s.wrist.updateMatrixWorld(true);
+
+  const gap = a.distanceTo(b);
+  if (!s.pinching && gap < 0.02 && !s.hit && !s.uiDown && !s.dragging) { s.pinching = true; grab(s, s.grabber.position); }
+  else if (s.pinching && gap > 0.04) { s.pinching = false; release(s); }
+}
+
+/* =====================================================================
+   Oturum
+   ===================================================================== */
+let xrSession = null, needsPlacing = false, startTime = 0;
+async function toggleXR() {
+  if (xrSession) { xrSession.end(); return; }
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['hand-tracking', 'plane-detection']
+    });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    xrSession = session; S.inXR = true;
+    camera.clearViewOffset();
+    renderer.setClearColor(0x000000, 0);
+    grid.visible = false; uiCanvas.style.display = 'none'; showBtn.style.display = 'none';
+    panel.visible = true; needsPlacing = true; startTime = performance.now();
+    setStatus('Karma gerçeklikte. Paneli başlığından tutup taşıyabilirsin.');
+    session.addEventListener('end', () => {
+      xrSession = null; S.inXR = false; S.planeInfo = null;
+      renderer.setClearColor(0x1b1f26, 1);
+      grid.visible = true; panel.visible = false; uiCanvas.style.display = 'block'; layoutDOM();
+      sides.forEach(s => { s.held = null; s.pinching = false; s.uiDown = false; s.dragging = false; s.line.visible = s.cursor.visible = false; uiMove(s.id, null); });
+      for (const [, o] of planeViz) { scene.remove(o.mesh); o.mesh.geometry.dispose(); }
+      planeViz.clear(); planes.length = 0;
+      A.reset(); scene.add(model); model.position.set(0, 0, 0); model.quaternion.identity();
+      dirty = true;
+    });
+  } catch (e) { setStatus('Karma gerçeklik başlatılamadı: ' + (e.message || e)); }
+}
+
+renderer.setAnimationLoop((t, frame) => {
+  if (renderer.xr.isPresenting) {
+    if (needsPlacing && performance.now() - startTime > 800) { bringToFront(); needsPlacing = false; }
+    if (frame) updatePlanes(frame);
+    sides.forEach(updateSide);
+  } else controls.update();
+  if (dirty) { dirty = false; draw(); }
+  renderer.render(scene, camera);
+});
+
+/* =====================================================================
+   Başlangıç
+   ===================================================================== */
+(async () => {
+  try { S.xrOK = !!(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')); } catch { S.xrOK = false; }
+  dirty = true;
+  await refreshHistory();
+  loadRemote();
+  const last = S.history[0];
+  if (last) openEntry(last);
+})();
+
+window.cad = { S, model, scene, planes, trySnap, parts: () => parts, regions: () => regions, uiMove, uiDown, uiUp, select, A, hit };
+</script>
+</body>
+</html>
