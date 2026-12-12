@@ -37,7 +37,7 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const S = {
   libTab: 'sunucu', treeScroll: 0, libScroll: 0, treeMax: 0, libMax: 0, tab: 'dosya',
   separate: false, wire: false, ghost: false, showPlanes: false,
-  snapTable: load('snapTable', true), snapWall: load('snapWall', true), snapDist: load('snapDist', 0.05), tableY: load('tableY', null), marking: false, panelScale: load('panelScale', 1),
+  snapTable: load('snapTable', true), snapWall: load('snapWall', true), snapDist: load('snapDist', 0.05), tableY: load('tableY', null), marking: false, panelScale: load('panelScale2', 0.75), fbScale: load('fbScale', 1.15),
   status: 'Bir model aç ya da kütüphaneden seç.', fileName: '',
   remote: { state: 'loading', items: [], error: '' }, history: [],
   inXR: false, xrOK: false, planeInfo: null
@@ -281,7 +281,9 @@ const A = {
   planes() { S.showPlanes = !S.showPlanes; dirty = true; },
   mark() { S.marking = !S.marking; setStatus(S.marking ? 'Masanın yüzeyine parmak ucunu (çimdik) ya da kumandanın ucunu (tetik) değdirip bir kez sıkıştır.' : 'İşaretleme iptal.'); },
   unmark() { S.tableY = null; save('tableY', null); S.marking = false; setStatus('Kayıtlı masa silindi.'); },
-  panelSize(f) { S.panelScale = clamp(S.panelScale * f, 0.5, 2.5); save('panelScale', S.panelScale); panel.scale.setScalar(S.panelScale); dirty = true; }
+  panelSize(f) { S.panelScale = clamp(S.panelScale * f, 0.5, 2.5); save('panelScale2', S.panelScale); panel.scale.setScalar(S.panelScale); dirty = true; },
+  panelHere() { if (S.inXR) placePanel(); },
+  quality() { const o = [1.0, 1.15, 1.3]; S.fbScale = o[(o.indexOf(S.fbScale) + 1) % o.length]; save('fbScale', S.fbScale); setStatus('Görüntü kalitesi x' + S.fbScale + '. Karma gerçeklikten çıkıp yeniden girince geçerli olur.'); }
 };
 const where = p => p.parent === model ? 'bütün' : sides.some(s => p.parent === s.wrist) ? 'elde' : 'ayrık';
 
@@ -290,10 +292,6 @@ const where = p => p.parent === model ? 'bütün' : sides.some(s => p.parent ===
    ===================================================================== */
 const planes = [];
 const planeViz = new Map();
-const envMeshes = new Map();
-let envList = [];
-const envRay = new THREE.Raycaster();
-envRay.firstHitOnly = true;
 
 function updatePlanes(frame) {
   planes.length = 0;
@@ -324,10 +322,7 @@ function updatePlanes(frame) {
     planes.push(makePlane(new THREE.Vector3(0, S.tableY, 0), new THREE.Vector3(0, 1, 0), true, [], new THREE.Matrix4(), 'kayıtlı masa'));
     h++;
   }
-  const info = { h, v, m: envList.length };
-  const o = S.planeInfo;
-  if (!o || o.h !== h || o.v !== v || o.m !== info.m) dirty = true;
-  S.planeInfo = info;
+  S.planeInfo = { h, v, m: envCount() };
 }
 function makePlane(origin, normal, hor, poly, inv, label) {
   const xs = poly.map(p => p[0]), zs = poly.map(p => p[1]);
@@ -354,47 +349,123 @@ function vizPlane(pl, m, poly, hor) {
   o.mesh.matrixWorldNeedsUpdate = true;
 }
 
-// Oda ağı (Quest'in taradığı gerçek yüzeyler): masa gibi etiketsiz yüzeyleri de bulur
-function updateMeshes(frame) {
+/* --- Oda ağı: Quest'in taradığı gerçek yüzeyler (etiketsiz masaları da bulur) ---
+   Ağır işi hareket sırasında yapmamak için: değişiklik durulunca, arka planda, karede en fazla
+   ~2.5 ms harcanarak "yukarı bakan üçgenler" bir ızgaraya dizilir. Sorgular ızgaradan yapılır. */
+const envMeshes = new Map();      // XRMesh -> { t, key, matrix, grid, job, stale, changedAt, viz, vizT }
+const CELL = 0.3;
+const cellKey = (ix, iz) => (ix + 4096) * 8192 + (iz + 4096);
+
+function* gridJob(vertices, indices, m) {
+  const tris = [], cells = new Map(), e = m.elements, w = new Float32Array(9);
+  const n = Math.floor(indices.length / 3);
+  for (let t = 0; t < n; t++) {
+    for (let k = 0; k < 3; k++) {
+      const i = indices[t * 3 + k] * 3, x = vertices[i], y = vertices[i + 1], z = vertices[i + 2];
+      w[k * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
+      w[k * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+      w[k * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+    }
+    const ux = w[3] - w[0], uy = w[4] - w[1], uz = w[5] - w[2], vx = w[6] - w[0], vy = w[7] - w[1], vz = w[8] - w[2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    const ymax = Math.max(w[1], w[4], w[7]);
+    if (len > 1e-12 && Math.abs(ny) / len > 0.7 && ymax < 2.0) {       // yatay yüzey (tavan hariç)
+      const id = tris.length / 9;
+      for (let q = 0; q < 9; q++) tris.push(w[q]);
+      const x0 = Math.floor(Math.min(w[0], w[3], w[6]) / CELL), x1 = Math.floor(Math.max(w[0], w[3], w[6]) / CELL);
+      const z0 = Math.floor(Math.min(w[2], w[5], w[8]) / CELL), z1 = Math.floor(Math.max(w[2], w[5], w[8]) / CELL);
+      if ((x1 - x0 + 1) * (z1 - z0 + 1) <= 2500)
+        for (let ix = x0; ix <= x1; ix++) for (let iz = z0; iz <= z1; iz++) {
+          const key = cellKey(ix, iz); let l = cells.get(key);
+          if (!l) cells.set(key, l = []);
+          l.push(id);
+        }
+    }
+    if ((t & 1023) === 1023) yield;
+  }
+  return { tris: Float32Array.from(tris), cells };
+}
+function tickBuilders(budget = 2.5) {
+  const end = performance.now() + budget;
+  for (const o of envMeshes.values()) {
+    while (o.job && performance.now() < end) {
+      const r = o.job.next();
+      if (r.done) { o.grid = r.value; o.job = null; }
+    }
+    if (performance.now() >= end) break;
+  }
+}
+function envCount() { let n = 0; for (const o of envMeshes.values()) if (o.grid) n++; return n; }
+function updateMeshes(frame, now) {
   const set = frame.detectedMeshes;
-  if (!set) { envList = []; return; }
-  const ref = renderer.xr.getReferenceSpace();
-  const seen = new Set();
+  if (!set) return;
+  const ref = renderer.xr.getReferenceSpace(), seen = new Set();
   for (const xm of set) {
     seen.add(xm);
     let o = envMeshes.get(xm);
-    if (!o || o.t !== xm.lastChangedTime) {
-      if (o) { scene.remove(o.mesh); o.mesh.geometry.dispose(); }
+    if (!o) envMeshes.set(xm, o = { t: -1, key: '', matrix: new THREE.Matrix4(), grid: null, job: null, stale: true, changedAt: now, viz: null, vizT: -2 });
+    const pose = frame.getPose(xm.meshSpace, ref);
+    if (pose) o.matrix.fromArray(pose.transform.matrix);
+    const key = [12, 13, 14].map(i => o.matrix.elements[i].toFixed(2)).join();
+    if (o.t !== xm.lastChangedTime || o.key !== key) { o.t = xm.lastChangedTime; o.key = key; o.stale = true; o.changedAt = now; }
+    if (o.stale && now - o.changedAt > 1200) {                         // durulunca kur
+      o.stale = false;
+      o.job = gridJob(new Float32Array(xm.vertices), new Uint32Array(xm.indices), o.matrix.clone());
+    }
+    if (S.showPlanes && o.vizT !== o.t && now - o.changedAt > 1200) {   // yalnızca "Yüzeyler" açıkken çiz
+      if (o.viz) { scene.remove(o.viz); o.viz.geometry.dispose(); }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(xm.vertices), 3));
       geo.setIndex(new THREE.BufferAttribute(new Uint32Array(xm.indices), 1));
-      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x35d0a0, wireframe: true, transparent: true, opacity: 0.35, side: THREE.DoubleSide }));
-      mesh.matrixAutoUpdate = false;
-      scene.add(mesh);
-      o = { mesh, t: xm.lastChangedTime }; envMeshes.set(xm, o);
+      o.viz = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x35d0a0, wireframe: true, transparent: true, opacity: 0.3 }));
+      o.viz.matrixAutoUpdate = false; o.viz.matrix.copy(o.matrix); o.viz.matrixWorldNeedsUpdate = true;
+      scene.add(o.viz); o.vizT = o.t;
     }
-    const pose = frame.getPose(xm.meshSpace, ref);
-    if (pose) { o.mesh.matrix.fromArray(pose.transform.matrix); o.mesh.matrixWorldNeedsUpdate = true; }
-    o.mesh.visible = S.showPlanes;
+    if (!S.showPlanes && o.viz) { scene.remove(o.viz); o.viz.geometry.dispose(); o.viz = null; o.vizT = -2; }
   }
-  for (const [xm, o] of envMeshes) if (!seen.has(xm)) { scene.remove(o.mesh); o.mesh.geometry.dispose(); envMeshes.delete(xm); }
-  envList = [...envMeshes.values()].map(o => o.mesh);
+  for (const [xm, o] of envMeshes) if (!seen.has(xm)) { if (o.viz) { scene.remove(o.viz); o.viz.geometry.dispose(); } envMeshes.delete(xm); }
+}
+function clearEnv() { for (const [, o] of envMeshes) if (o.viz) { scene.remove(o.viz); o.viz.geometry.dispose(); } envMeshes.clear(); }
+
+// (x,z) noktasının altındaki/üstündeki tüm yatay yüzey yükseklikleri
+function heightsAt(x, z, out) {
+  out.length = 0;
+  const key = cellKey(Math.floor(x / CELL), Math.floor(z / CELL));
+  for (const o of envMeshes.values()) {
+    const g = o.grid, list = g && g.cells.get(key);
+    if (!list) continue;
+    const t = g.tris;
+    for (const id of list) {
+      const b = id * 9;
+      const x0 = t[b], y0 = t[b + 1], z0 = t[b + 2], x1 = t[b + 3], y1 = t[b + 4], z1 = t[b + 5], x2 = t[b + 6], y2 = t[b + 7], z2 = t[b + 8];
+      const d = (z1 - z2) * (x0 - x2) + (x2 - x1) * (z0 - z2);
+      if (Math.abs(d) < 1e-12) continue;
+      const l1 = ((z1 - z2) * (x - x2) + (x2 - x1) * (z - z2)) / d;
+      const l2 = ((z2 - z0) * (x - x2) + (x0 - x2) * (z - z2)) / d;
+      const l3 = 1 - l1 - l2;
+      if (l1 < -1e-4 || l2 < -1e-4 || l3 < -1e-4) continue;
+      out.push(l1 * y0 + l2 * y1 + l3 * y2);
+    }
+  }
+  return out;
 }
 
-function forWorldVerts(obj, cb) {
+// Parçanın noktalarını seyrelterek tarar (çok yoğun modellerde bile hızlı)
+function forWorldVerts(obj, cb, cap = 6000) {
   obj.updateMatrixWorld(true);
   const v = new THREE.Vector3();
   obj.traverse(o => {
     if (!o.isMesh || !o.visible) return;
-    const pos = o.geometry.attributes.position;
-    for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld); cb(v); }
+    const pos = o.geometry.attributes.position, step = Math.max(1, Math.floor(pos.count / cap));
+    for (let i = 0; i < pos.count; i += step) { v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld); cb(v); }
   });
 }
 
 // Bırakılan nesneyi masaya / duvara oturtur. Tüm noktalar tek geçişte taranır.
 function trySnap(obj) {
   if (!S.snapTable && !S.snapWall) return null;
-  const wantMesh = S.snapTable && envList.length > 0;
+  const wantMesh = S.snapTable && envCount() > 0;
   obj.updateMatrixWorld(true);
   const bb = new THREE.Box3().setFromObject(obj);
   if (bb.isEmpty()) return null;
@@ -412,6 +483,7 @@ function trySnap(obj) {
     if (lo > S.snapDist || hi < -S.snapDist) continue;          // uzak yüzeyleri hemen ele
     act.push({ pl, min: Infinity, low: new THREE.Vector3() });
   }
+  if (wantMesh && bb.min.y > 2.2) return null;
   if (!act.length && !wantMesh) return null;
 
   let minY = Infinity; const lowPts = [];
@@ -440,17 +512,15 @@ function trySnap(obj) {
   return null;
 }
 function meshSnap(obj, pts) {
-  const up = 0.04, dir = new THREE.Vector3(0, -1, 0);
-  envRay.near = 0; envRay.far = S.snapDist + up;
+  const up = 0.04, hs = [];
   let gapMin = null;
   for (const p of pts) {
-    envRay.set(new THREE.Vector3(p.x, p.y + up, p.z), dir);
-    const h = envRay.intersectObjects(envList, false)[0];
-    if (!h || !h.face) continue;
-    const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
-    if (n.y < 0.7) continue;                                      // yalnızca yukarı bakan yüzeyler
-    const gap = h.distance - up;
-    if (gapMin === null || gap < gapMin) gapMin = gap;
+    heightsAt(p.x, p.z, hs);
+    for (const h of hs) {
+      if (h > p.y + up || h < p.y - S.snapDist) continue;
+      const gap = p.y - h;
+      if (gapMin === null || gap < gapMin) gapMin = gap;
+    }
   }
   if (gapMin === null) return null;
   obj.position.y -= gapMin;
@@ -465,6 +535,7 @@ function markTable(p) {
 // Kullanıcının önündeki masayı bul (kafadan aşağı doğru ışınlar)
 function findSurface() {
   const { pos, dir } = headPose();
+  const hs = [];
   for (const pitch of [30, 45, 60, 20]) {
     const r = pitch * Math.PI / 180;
     const d = dir.clone().multiplyScalar(Math.cos(r)); d.y = -Math.sin(r);
@@ -478,11 +549,12 @@ function findSurface() {
       const pt = pos.clone().addScaledVector(d, t);
       if (insidePlane(pl, pt, 0.05) && (!best || t < best.t)) best = { t, pt };
     }
-    if (envList.length) {
-      envRay.near = 0; envRay.far = 2.2; envRay.set(pos, d);
-      for (const h of envRay.intersectObjects(envList, false)) {
-        const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : null;
-        if (n && n.y > 0.7 && h.point.y > 0.3) { if (!best || h.distance < best.t) best = { t: h.distance, pt: h.point.clone() }; break; }
+    if (envCount() > 0) {                                          // ışını adım adım yürüt, yüzeyi geçtiği yeri bul
+      for (let t = 0.15; t <= 2.2 && !(best && best.t < t); t += 0.04) {
+        const px = pos.x + d.x * t, py = pos.y + d.y * t, pz = pos.z + d.z * t, prev = py - d.y * 0.04;
+        heightsAt(px, pz, hs);
+        const h = hs.find(h => h > 0.3 && h < pos.y - 0.2 && prev > h && py <= h);
+        if (h !== undefined) { if (!best || t < best.t) best = { t, pt: new THREE.Vector3(px, h, pz) }; break; }
       }
     }
     if (best) return best.pt;
@@ -499,6 +571,7 @@ document.body.appendChild(uiCanvas);
 const g = uiCanvas.getContext('2d');
 const uiTex = new THREE.CanvasTexture(uiCanvas);
 uiTex.colorSpace = THREE.SRGBColorSpace; uiTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+uiTex.generateMipmaps = false; uiTex.minFilter = THREE.LinearFilter;   // her yenilemede mip üretme maliyeti olmasın
 
 let regions = [];
 const ptrs = new Map();
@@ -557,6 +630,7 @@ const ICON = {
   planes() { P([4, 20], [10, 8], [24, 8], [18, 20]); g.closePath(); g.stroke(); P([7, 14], [21, 14]); g.stroke(); P([14, 8], [11, 20]); g.stroke(); },
   vr() { rr(2, 8, 24, 13, 5, null, g.strokeStyle); g.stroke(); g.beginPath(); g.arc(9, 14, 2.5, 0, 7); g.arc(19, 14, 2.5, 0, 7); g.fill(); },
   cube() { box(5, 8, 13, 5); },
+  gear() { g.beginPath(); g.arc(14, 14, 5, 0, 7); g.stroke(); for (let a = 0; a < 8; a++) { const c = Math.cos(a * Math.PI / 4), s = Math.sin(a * Math.PI / 4); P([14 + c * 8, 14 + s * 8], [14 + c * 11, 14 + s * 11]); g.stroke(); } },
   mark() { P([2, 24], [26, 24]); g.stroke(); P([14, 3], [14, 19]); g.stroke(); P([8, 13], [14, 19], [20, 13]); g.stroke(); },
   tree() { P([5, 5], [5, 22], [10, 22]); g.stroke(); P([5, 13], [10, 13]); g.stroke(); g.strokeRect(12, 8, 11, 10); },
   file() { P([6, 3], [16, 3], [22, 9], [22, 25], [6, 25]); g.closePath(); g.stroke(); P([16, 3], [16, 9], [22, 9]); g.stroke(); },
@@ -625,7 +699,8 @@ function ribbonGroups() {
         { l: 'Küçült', i: 'minus', click: () => A.rescale(0.8), tip: 'Modeli küçült' },
         { l: 'Gerçek ölçü', i: 'one', sub: '%' + pct, click: A.scale1, tip: 'Gerçek boyuta (1:1) dön' }]],
       ['Konum', [
-        { l: 'Önüme getir', i: 'front', dis: !S.inXR, click: bringToFront, tip: 'Modeli ve paneli önüne getir' }]]];
+        { l: 'Önüme getir', i: 'front', dis: !S.inXR, click: bringToFront, tip: 'Modeli masaya, paneli önüne getir' },
+        { l: 'Paneli getir', i: 'vr', dis: !S.inXR, click: A.panelHere, tip: 'Yalnızca paneli önüne getir' }]]];
     case 'montaj': return [
       ['Mod', [
         { l: S.separate ? 'Parça modu' : 'Bütün modu', i: S.separate ? 'parts' : 'whole', on: S.separate, click: () => { S.separate = !S.separate; dirty = true; },
@@ -649,7 +724,9 @@ function ribbonGroups() {
         { l: 'Yüzeyler', i: 'planes', on: S.showPlanes, click: A.planes, tip: 'Algılanan masa, duvar ve oda ağını renkli göster (VR)' }]],
       ['Panel', [
         { l: 'Büyüt', i: 'plus', dis: !S.inXR, click: () => A.panelSize(1.15), tip: 'VR panelini büyüt' },
-        { l: 'Küçült', i: 'minus', dis: !S.inXR, click: () => A.panelSize(0.87), tip: 'VR panelini küçült' }]]];
+        { l: 'Küçült', i: 'minus', dis: !S.inXR, click: () => A.panelSize(0.87), tip: 'VR panelini küçült' }]],
+      ['Görüntü', [
+        { l: 'Kalite', i: 'gear', sub: 'x' + S.fbScale, click: A.quality, tip: 'VR çözünürlüğü (1.0 hızlı, 1.3 net). Kasıyorsa düşür. Yeniden girince geçerli' }]]];
   }
 }
 
@@ -808,7 +885,7 @@ function uiMove(id, x, y) {
   if (!p) { p = { hk: '' }; ptrs.set(id, p); }
   p.x = x; p.y = y;
   if (p.down) {
-    if (Math.abs(y - p.sy) > 8) p.dragged = true;
+    if (Math.abs(y - p.sy) > 12) p.dragged = true;
     if (p.dragged && p.scroll) scrollTo(p.scroll, p.base - (y - p.sy));
   }
   const r = hit(x, y, r => r.click || r.scroll || r.drag || r.tip);
@@ -825,7 +902,8 @@ function uiUp(id) {
   const p = ptrs.get(id);
   if (!p || !p.down) return;
   p.down = false;
-  if (!p.dragged && p.region?.click) p.region.click();
+  const r = p.region;
+  if (!p.dragged && r?.click && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) r.click();   // parmak düğmenin dışına kaydıysa tıklama sayılmaz
   dirty = true;
 }
 function scrollTo(name, v) {
@@ -878,8 +956,9 @@ renderer.domElement.addEventListener('pointerup', e => {
 /* =====================================================================
    VR: panel, eller, kumandalar
    ===================================================================== */
+const PH = PANEL_W * H / W;
 const panel = new THREE.Mesh(
-  new THREE.PlaneGeometry(PANEL_W, PANEL_W * H / W),
+  new THREE.PlaneGeometry(PANEL_W, PH),
   new THREE.MeshBasicMaterial({ map: uiTex, transparent: true, side: THREE.DoubleSide, toneMapped: false })
 );
 panel.visible = false;
@@ -909,16 +988,15 @@ function bringToFront() {
   }
   placePanel();
 }
-function placePanel() {
+function placePanel() {                                            // el uzanıp dokunabilsin diye yakın
   const { pos, dir } = headPose();
   scene.attach(panel);
-  panel.position.copy(pos).addScaledVector(dir, 0.8);
-  panel.position.y = pos.y - 0.05;
-  panel.lookAt(pos.x, pos.y - 0.05, pos.z);
+  panel.position.copy(pos).addScaledVector(dir, 0.55);
+  panel.position.y = pos.y + 0.02;
+  panel.lookAt(pos.x, pos.y + 0.02, pos.z);
   dirty = true;
 }
 
-const raycaster = new THREE.Raycaster();
 const dotGeo = new THREE.SphereGeometry(0.006);
 const sides = [0, 1].map(i => {
   const hand = renderer.xr.getHand(i);
@@ -928,42 +1006,37 @@ const sides = [0, 1].map(i => {
   scene.add(hand, ctrl, grabber, wrist);
   const tips = [0, 1].map(() => new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0x55ccff })));
   scene.add(...tips);
-  const lg = new THREE.BufferGeometry();
-  lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
-  const line = new THREE.Line(lg, new THREE.LineBasicMaterial({ color: 0x55ccff }));
-  line.frustumCulled = false;
-  const cursor = new THREE.Mesh(new THREE.SphereGeometry(0.008), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-  line.visible = cursor.visible = false;
-  scene.add(line, cursor);
-  const s = { id: 'vr' + i, hand, ctrl, grabber, wrist, tips, line, cursor, src: null, held: null,
+  const cursor = new THREE.Mesh(new THREE.SphereGeometry(0.007), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.9 }));
+  cursor.visible = false; cursor.renderOrder = 999;
+  scene.add(cursor);
+  const s = { id: 'vr' + i, hand, ctrl, grabber, wrist, tips, cursor, src: null, held: null,
               mode: null, anchor: 'pinch', active: false, curl: 1,
-              isHand: false, tracked: false, hit: null, uiDown: false, dragging: false };
+              isHand: false, tracked: false, tipPanel: null, touching: false, dragging: false };
 
   ctrl.addEventListener('connected', e => { s.isHand = !!e.data.hand; s.src = e.data; });
   ctrl.addEventListener('selectstart', () => {
-    if (s.hit) {
-      const r = hit(s.hit.x, s.hit.y);
-      if (r?.drag === 'panel') { s.dragging = true; ctrl.attach(panel); }
-      else { s.uiDown = true; uiDown(s.id, s.hit.x, s.hit.y); }
-      return;
-    }
-    if (s.isHand) return;
+    if (s.isHand) return;                                          // eller kendi çimdik algılamasını kullanır
     grabber.position.setFromMatrixPosition(ctrl.matrixWorld);
     grabber.quaternion.setFromRotationMatrix(ctrl.matrixWorld);
     grabber.updateMatrixWorld(true);
+    if (nearTitle(s)) { startPanelDrag(s); return; }
     if (S.marking) { markTable(grabber.position); return; }
+    if (s.touching) return;
     s.active = true;
     grab(s, grabber.position, 0.04);
   });
   ctrl.addEventListener('selectend', () => {
-    if (s.dragging) { s.dragging = false; scene.attach(panel); return; }
-    if (s.uiDown) { s.uiDown = false; uiUp(s.id); return; }
     if (s.isHand) return;
     s.active = false;
     release(s);
   });
   return s;
 });
+
+// Panel başlığına yakınken çimdik/tetik: paneli taşır
+const nearTitle = s => !!s.tipPanel && s.tipPanel.y < 40 && s.tipPanel.dist < 0.1 && s.tipPanel.dist > -0.08;
+function startPanelDrag(s) { s.dragging = true; s.grabber.attach(panel); }
+function endPanelDrag(s) { s.dragging = false; scene.attach(panel); }
 
 function grab(s, point, radius = 0.04) {
   let best = null, bestDist = radius, bestSize = Infinity;
@@ -1005,7 +1078,6 @@ function updateTwoHand() {
   obj.quaternion.copy(q).multiply(q0);
   obj.scale.copy(s0).multiplyScalar(f);
   obj.position.copy(pos0).sub(m0).applyQuaternion(q).multiplyScalar(f).add(pa.clone().add(pb).multiplyScalar(0.5));
-  dirty = true;
 }
 function endTwoHand(releasing) {
   const { obj, a, b } = twoHand;
@@ -1022,6 +1094,7 @@ function settle(obj) {
 }
 
 function release(s) {
+  if (s.dragging) { endPanelDrag(s); return; }
   if (twoHand && (twoHand.a === s || twoHand.b === s)) { endTwoHand(s); return; }
   const obj = s.held;
   if (!obj) return;
@@ -1042,46 +1115,41 @@ function release(s) {
 }
 
 const FINGERTIPS = ['index-finger-tip', 'middle-finger-tip', 'ring-finger-tip', 'pinky-finger-tip'];
-const FIST_CLOSE = 0.065, FIST_OPEN = 0.09;          // parmak ucu - avuç içi ortalama uzaklığı (metre)
+const FIST_CLOSE = 0.075, FIST_OPEN = 0.10;   // en uzak parmak ucunun avuç içine uzaklığı (metre); tek parmakla işaret etmek yumruk sayılmaz
+const _tip = new THREE.Vector3();
 
 function updateSide(s) {
-  // --- panel ışını ---
-  s.hit = null;
-  if (s.ctrl.visible && panel.visible && !s.dragging) {
-    panel.updateMatrixWorld();
-    const o = new THREE.Vector3().setFromMatrixPosition(s.ctrl.matrixWorld);
-    const d = new THREE.Vector3(0, 0, -1).transformDirection(s.ctrl.matrixWorld);
-    raycaster.set(o, d);
-    const h = raycaster.intersectObject(panel, false)[0];
-    if (h && h.uv) s.hit = { x: h.uv.x * W, y: (1 - h.uv.y) * H, point: h.point, origin: o, dir: d };
-  }
-  if (s.hit) uiMove(s.id, s.hit.x, s.hit.y); else if (!s.uiDown) uiMove(s.id, null);
-  if (s.hit && s.src?.gamepad) {                       // başparmak çubuğu ile liste kaydırma
-    const ay = s.src.gamepad.axes[3] || 0;
-    const r = hit(s.hit.x, s.hit.y, r => r.scroll);
-    if (r && Math.abs(ay) > 0.2) scrollBy(r.scroll, ay * 14);
-  }
-  const showLine = s.ctrl.visible && panel.visible && (s.hit || !s.isHand);
-  s.line.visible = !!showLine;
-  s.cursor.visible = !!s.hit;
-  if (showLine) {
-    const pa = s.line.geometry.attributes.position;
-    if (s.hit) {
-      pa.setXYZ(0, s.hit.origin.x, s.hit.origin.y, s.hit.origin.z); pa.setXYZ(1, s.hit.point.x, s.hit.point.y, s.hit.point.z);
-      s.cursor.position.copy(s.hit.point);
-    } else {
-      const o = new THREE.Vector3().setFromMatrixPosition(s.ctrl.matrixWorld);
-      const e = new THREE.Vector3(0, 0, -0.25).transformDirection(s.ctrl.matrixWorld).multiplyScalar(0.25).add(o);
-      pa.setXYZ(0, o.x, o.y, o.z); pa.setXYZ(1, e.x, e.y, e.z);
-    }
-    pa.needsUpdate = true;
-  }
-
-  // --- el takibi ---
+  // --- el durumu ---
   const j = s.hand.joints;
   const thumb = j?.['thumb-tip'], index = j?.['index-finger-tip'], wr = j?.['wrist'], knuckle = j?.['middle-finger-phalanx-proximal'];
   s.tracked = !!(s.isHand && s.hand.visible && thumb && index && wr && knuckle && FINGERTIPS.every(n => j[n]));
   s.tips.forEach(t => t.visible = s.tracked);
+
+  // --- panele dokunma: el için işaret parmağı ucu, kumanda için ucu. Uzaktan çalışmaz. ---
+  let tip = null;
+  if (s.isHand) { if (s.tracked) tip = index.getWorldPosition(_tip); }
+  else if (s.ctrl.visible) tip = _tip.setFromMatrixPosition(s.ctrl.matrixWorld);
+  s.tipPanel = null;
+  if (tip && panel.visible && !s.dragging) {
+    panel.updateMatrixWorld();
+    const l = panel.worldToLocal(tip.clone());
+    const dist = l.z * panel.scale.x;
+    const x = (l.x / PANEL_W + 0.5) * W, y = (0.5 - l.y / PH) * H;
+    if (x >= 0 && x <= W && y >= 0 && y <= H && dist > -0.08 && dist < 0.1) s.tipPanel = { x, y, dist, l };
+  }
+  const tp = s.tipPanel;
+  if (tp) {
+    uiMove(s.id, tp.x, tp.y);
+    if (!s.touching && tp.dist < 0.012 && tp.dist > -0.05 && !s.mode) { s.touching = true; uiDown(s.id, tp.x, tp.y); }
+    else if (s.touching && (tp.dist > 0.03 || tp.dist < -0.07)) { s.touching = false; uiUp(s.id); }
+    s.cursor.visible = true;
+    s.cursor.position.copy(panel.localToWorld(new THREE.Vector3(tp.l.x, tp.l.y, 0.003 / panel.scale.x)));
+    s.cursor.material.color.set(s.touching ? 0x4cc38a : 0xffffff);
+  } else {
+    if (s.touching) { s.touching = false; uiUp(s.id); }
+    uiMove(s.id, null);
+    s.cursor.visible = false;
+  }
 
   if (!s.isHand) {
     s.grabber.position.setFromMatrixPosition(s.ctrl.matrixWorld);
@@ -1091,6 +1159,7 @@ function updateSide(s) {
   }
   if (!s.tracked) return;
 
+  // --- tutma: çimdik ya da avucu kapatma ---
   const a = thumb.getWorldPosition(new THREE.Vector3());
   const b = index.getWorldPosition(new THREE.Vector3());
   s.tips[0].position.copy(a); s.tips[1].position.copy(b);
@@ -1101,9 +1170,9 @@ function updateSide(s) {
   s.wrist.updateMatrixWorld(true);
 
   let curl = 0;
-  const tp = new THREE.Vector3();
-  for (const n of FINGERTIPS) curl += j[n].getWorldPosition(tp).distanceTo(palm);
-  s.curl = curl /= 4;
+  const tp2 = new THREE.Vector3();
+  for (const n of FINGERTIPS) curl = Math.max(curl, j[n].getWorldPosition(tp2).distanceTo(palm));
+  s.curl = curl;
   const gap = a.distanceTo(b);
   const pinchMid = a.clone().add(b).multiplyScalar(0.5);
 
@@ -1114,13 +1183,14 @@ function updateSide(s) {
     s.grabber.updateMatrixWorld(true);
   };
   const begin = radius => {
+    if (nearTitle(s)) { startPanelDrag(s); return; }
     if (S.marking && s.mode === 'pinch') { markTable(s.grabber.position); return; }
     grab(s, s.grabber.position, radius);
   };
 
   if (!s.mode) {
     setAnchor('pinch');
-    if (!s.hit && !s.uiDown && !s.dragging) {
+    if (!s.touching && !s.dragging) {
       if (curl < FIST_CLOSE) { s.mode = 'fist'; s.active = true; setAnchor('palm'); begin(0.06); }       // avucu kapat
       else if (gap < 0.02) { s.mode = 'pinch'; s.active = true; begin(0.04); }                           // çimdik
     }
@@ -1134,7 +1204,7 @@ function updateSide(s) {
 /* =====================================================================
    Oturum
    ===================================================================== */
-let xrSession = null, needsPlacing = false, startTime = 0, lastDraw = 0;
+let xrSession = null, needsPlacing = false, startTime = 0, lastDraw = 0, lastPlane = 0, lastMesh = 0, lastInfo = 0, lastInfoKey = '';
 async function toggleXR() {
   if (xrSession) { xrSession.end(); return; }
   try {
@@ -1143,23 +1213,22 @@ async function toggleXR() {
       optionalFeatures: ['hand-tracking', 'plane-detection', 'mesh-detection']
     });
     renderer.xr.setReferenceSpaceType('local-floor');
-    renderer.xr.setFramebufferScaleFactor(1.3);     // panel yazıları daha net
-    renderer.xr.setFoveation(0.4);                  // kenarlarda bulanıklığı azalt
+    renderer.xr.setFramebufferScaleFactor(S.fbScale);   // yüksek = net ama ağır
+    renderer.xr.setFoveation(0.4);
     await renderer.xr.setSession(session);
     xrSession = session; S.inXR = true; headValid = false;
     camera.clearViewOffset();
     renderer.setClearColor(0x000000, 0);
     grid.visible = false; uiCanvas.style.display = 'none'; showBtn.style.display = 'none';
     panel.visible = true; needsPlacing = true; startTime = performance.now();
-    setStatus('Karma gerçeklikte. Paneli başlığından tutup taşıyabilirsin.');
+    setStatus('Karma gerçeklikte. Paneli parmak ucunla (kumandada uçla) dokunarak kullan; başlığından çimdikleyip taşıyabilirsin.');
     session.addEventListener('end', () => {
       xrSession = null; S.inXR = false; S.planeInfo = null; headValid = false; twoHand = null; S.marking = false;
       renderer.setClearColor(0x1b1f26, 1);
       grid.visible = true; panel.visible = false; uiCanvas.style.display = 'block'; layoutDOM();
-      sides.forEach(s => { s.held = null; s.mode = null; s.active = false; s.uiDown = false; s.dragging = false; s.line.visible = s.cursor.visible = false; uiMove(s.id, null); });
+      sides.forEach(s => { s.held = null; s.mode = null; s.active = false; s.touching = false; s.dragging = false; s.cursor.visible = false; uiMove(s.id, null); });
       for (const [, o] of planeViz) { scene.remove(o.mesh); o.mesh.geometry.dispose(); }
-      for (const [, o] of envMeshes) { scene.remove(o.mesh); o.mesh.geometry.dispose(); }
-      planeViz.clear(); envMeshes.clear(); envList = []; planes.length = 0;
+      planeViz.clear(); clearEnv(); planes.length = 0;
       A.reset(); scene.add(model); model.position.set(0, 0, 0); model.quaternion.identity(); model.scale.set(1, 1, 1);
       dirty = true;
     });
@@ -1171,15 +1240,21 @@ renderer.setAnimationLoop((t, frame) => {
     if (frame) {
       const vp = frame.getViewerPose(renderer.xr.getReferenceSpace());
       if (vp) { headMat.fromArray(vp.transform.matrix); headValid = true; }
-      updatePlanes(frame);
-      updateMeshes(frame);
+      if (t - lastPlane > 250) { lastPlane = t; updatePlanes(frame); }        // yüzeyler saniyede ~4 kez
+      if (t - lastMesh > 500) { lastMesh = t; updateMeshes(frame, t); }       // oda ağı saniyede ~2 kez
     }
+    tickBuilders(2.5);
     if (needsPlacing) {                              // kafa konumu okunmadan yerleştirme yapma
       const el = performance.now() - startTime;
       if ((headValid && headMat.elements[13] > 0.3 && el > 1200) || el > 6000) { bringToFront(); needsPlacing = false; }
     }
     sides.forEach(updateSide);
     updateTwoHand();
+    if (t - lastInfo > 1500) {                       // durum çubuğundaki sayıları nadiren yenile
+      lastInfo = t;
+      const k = JSON.stringify(S.planeInfo) + S.tableY;
+      if (k !== lastInfoKey) { lastInfoKey = k; dirty = true; }
+    }
   } else controls.update();
   if (dirty && (!S.inXR || t - lastDraw > 90)) { dirty = false; lastDraw = t; draw(); }   // VR'da en fazla ~11 kez/sn çiz
   renderer.render(scene, camera);
@@ -1197,7 +1272,9 @@ renderer.setAnimationLoop((t, frame) => {
   if (last) openEntry(last);
 })();
 
-window.cad = { S, model, scene, planes, trySnap, sides, updateSide, updateTwoHand, startTwoHand, grab, release, envInject: l => { envList = l; }, meshSnap, findSurface, headMat, setHead: v => { headValid = v; },  parts: () => parts, regions: () => regions, uiMove, uiDown, uiUp, select, A, hit };
+window.cad = { S, model, scene, planes, trySnap, sides, updateSide, updateTwoHand, startTwoHand, grab, release, panel, W, H, PANEL_W, PH, headMat, setHead: v => { headValid = v; }, findSurface, heightsAt, envCount, envAddSoup, parts: () => parts, regions: () => regions, uiMove, uiDown, uiUp, select, A, hit };
+// Test için: üçgen listesinden oda ağı ızgarası kur
+function envAddSoup(verts, indices, matrix) { const it = gridJob(verts, indices, matrix); let r; while (!(r = it.next()).done); envMeshes.set({}, { grid: r.value, job: null, matrix, t: 0, key: '', stale: false, changedAt: 0, viz: null, vizT: -2 }); }
 </script>
 </body>
 </html>
