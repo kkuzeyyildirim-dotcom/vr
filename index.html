@@ -37,7 +37,7 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const S = {
   libTab: 'sunucu', treeScroll: 0, libScroll: 0, treeMax: 0, libMax: 0, tab: 'dosya',
   separate: false, wire: false, ghost: false, showPlanes: false,
-  snapTable: load('snapTable', true), snapWall: load('snapWall', true), snapDist: load('snapDist', 0.05), tableY: load('tableY', null), marking: false, panelScale: load('panelScale2', 0.75), fbScale: load('fbScale', 1.15),
+  snapTable: load('snapTable', true), snapWall: load('snapWall', true), snapDist: load('snapDist', 0.05), tableY: load('tableY', null), gClap: load('gClap', true), gSnap: load('gSnap', true), marking: false, panelScale: load('panelScale2', 0.75), fbScale: load('fbScale', 1.15),
   status: 'Bir model aç ya da kütüphaneden seç.', fileName: '',
   remote: { state: 'loading', items: [], error: '' }, history: [],
   inXR: false, xrOK: false, planeInfo: null
@@ -272,7 +272,7 @@ const A = {
     setStatus(n ? 'Eldeki parçalar çıkarıldı.' : 'Elde parça yok.');
   },
   rescale(f) { model.scale.multiplyScalar(f); parts.forEach(p => { if (p.parent !== model) p.scale.multiplyScalar(f); }); dirty = true; },
-  scale1() { model.scale.set(1, 1, 1); parts.forEach(p => { if (p.parent !== model) p.scale.set(1, 1, 1); }); dirty = true; },
+  scale1() { resetSize(false); },
   wire() { S.wire = !S.wire; applyLook(); dirty = true; },
   ghost() { S.ghost = !S.ghost; applyLook(); dirty = true; },
   table() { S.snapTable = !S.snapTable; save('snapTable', S.snapTable); dirty = true; },
@@ -283,6 +283,8 @@ const A = {
   unmark() { S.tableY = null; save('tableY', null); S.marking = false; setStatus('Kayıtlı masa silindi.'); },
   panelSize(f) { S.panelScale = clamp(S.panelScale * f, 0.5, 2.5); save('panelScale2', S.panelScale); panel.scale.setScalar(S.panelScale); dirty = true; },
   panelHere() { if (S.inXR) placePanel(); },
+  gClap() { S.gClap = !S.gClap; save('gClap', S.gClap); dirty = true; },
+  gSnap() { S.gSnap = !S.gSnap; save('gSnap', S.gSnap); dirty = true; },
   quality() { const o = [1.0, 1.15, 1.3]; S.fbScale = o[(o.indexOf(S.fbScale) + 1) % o.length]; save('fbScale', S.fbScale); setStatus('Görüntü kalitesi x' + S.fbScale + '. Karma gerçeklikten çıkıp yeniden girince geçerli olur.'); }
 };
 const where = p => p.parent === model ? 'bütün' : sides.some(s => p.parent === s.wrist) ? 'elde' : 'ayrık';
@@ -630,6 +632,8 @@ const ICON = {
   planes() { P([4, 20], [10, 8], [24, 8], [18, 20]); g.closePath(); g.stroke(); P([7, 14], [21, 14]); g.stroke(); P([14, 8], [11, 20]); g.stroke(); },
   vr() { rr(2, 8, 24, 13, 5, null, g.strokeStyle); g.stroke(); g.beginPath(); g.arc(9, 14, 2.5, 0, 7); g.arc(19, 14, 2.5, 0, 7); g.fill(); },
   cube() { box(5, 8, 13, 5); },
+  clap() { P([5, 22], [9, 8], [13, 8], [11, 22]); g.closePath(); g.stroke(); P([23, 22], [19, 8], [15, 8], [17, 22]); g.closePath(); g.stroke(); P([14, 2], [14, 5]); g.stroke(); P([6, 4], [8, 6]); g.stroke(); P([22, 4], [20, 6]); g.stroke(); },
+  snap() { g.beginPath(); g.arc(10, 16, 4, 0, 7); g.stroke(); P([14, 16], [22, 8]); g.stroke(); P([20, 4], [20, 8]); g.stroke(); P([24, 8], [27, 8]); g.stroke(); P([24, 12], [26, 14]); g.stroke(); },
   gear() { g.beginPath(); g.arc(14, 14, 5, 0, 7); g.stroke(); for (let a = 0; a < 8; a++) { const c = Math.cos(a * Math.PI / 4), s = Math.sin(a * Math.PI / 4); P([14 + c * 8, 14 + s * 8], [14 + c * 11, 14 + s * 11]); g.stroke(); } },
   mark() { P([2, 24], [26, 24]); g.stroke(); P([14, 3], [14, 19]); g.stroke(); P([8, 13], [14, 19], [20, 13]); g.stroke(); },
   tree() { P([5, 5], [5, 22], [10, 22]); g.stroke(); P([5, 13], [10, 13]); g.stroke(); g.strokeRect(12, 8, 11, 10); },
@@ -667,7 +671,7 @@ function drawTitle() {
 }
 
 function drawTabs() {
-  const tabs = [['dosya', 'Dosya'], ['gorunum', 'Görünüm'], ['montaj', 'Montaj'], ['ayarlar', 'Ayarlar']];
+  const tabs = [['dosya', 'Dosya'], ['gorunum', 'Görünüm'], ['montaj', 'Montaj'], ['ayarlar', 'Ayarlar'], ['vr', 'VR']];
   let x = 8;
   for (const [id, label] of tabs) {
     const on = S.tab === id, w = 118, h = hov(x, 38, w, 28);
@@ -712,11 +716,15 @@ function ribbonGroups() {
       ['Montaj', [
         { l: 'Birleştir', i: 'merge', click: A.reset, tip: 'Tüm parçaları eski yerine koy' },
         { l: 'Elden çıkar', i: 'unwear', click: A.unwear, tip: 'Ele takılı parçaları bırak' }]]];
-    default: return [
+    case 'ayarlar': return [
       ['Yüzeye yapış', [
         { l: 'Masa', i: 'table', on: S.snapTable, click: A.table, tip: 'Masa ve yatay yüzeylere bırakınca otomatik otursun' },
         { l: 'Duvar', i: 'wall', on: S.snapWall, click: A.wall, tip: 'Duvar ve dikey yüzeylere bırakınca otomatik yapışsın' },
         { l: 'Mesafe', i: 'ruler', sub: cm + ' cm', click: A.dist, tip: 'Yüzeye ne kadar yaklaşınca yapışsın' }]],
+      ['Hareketler', [
+        { l: 'Alkış', i: 'clap', on: S.gClap, click: A.gClap, tip: 'İki avucunu çırpınca model gerçek boyuna döner ve önüne gelir' },
+        { l: 'Şıklatma', i: 'snap', on: S.gSnap, click: A.gSnap, tip: 'Parmak şıklatınca model gerçek boyuna döner (el takibi bazen kaçırabilir)' }]]];
+    default: return [
       ['Masa', [
         { l: 'Masayı işaretle', i: 'mark', on: S.marking, dis: !S.inXR, click: A.mark, tip: 'Masa otomatik bulunmuyorsa: yüzeyine dokunup bir kez sıkıştırarak yüksekliğini kaydet' },
         { l: 'İşareti sil', i: 'trash', dis: S.tableY == null, click: A.unmark, tip: 'Kayıtlı masa yüksekliğini sil' }]],
@@ -976,16 +984,19 @@ function headPose() {
   dir.normalize();
   return { pos, dir };
 }
-function bringToFront() {
+function frontTarget() {
   const { pos, dir } = headPose();
-  if (model.parent !== scene) scene.attach(model);
   const spot = findSurface();
-  if (spot) { model.position.copy(spot); setStatus('Model masaya yerleştirildi.'); }
-  else {
-    model.position.copy(pos).addScaledVector(dir, 0.5);
-    model.position.y = Math.max(pos.y - 0.35, 0.5);               // hiçbir zaman yerin altına inmesin
-    setStatus('Masa bulunamadı, model önüne konuldu. Ayarlar > Masayı işaretle ile masayı gösterebilirsin.');
-  }
+  if (spot) return { p: spot.clone(), msg: 'Model masaya yerleştirildi.' };
+  const p = pos.clone().addScaledVector(dir, 0.5);
+  p.y = Math.max(pos.y - 0.35, 0.5);                                // hiçbir zaman yerin altına inmesin
+  return { p, msg: 'Masa bulunamadı, model önüne konuldu. VR sekmesi > Masayı işaretle ile masayı gösterebilirsin.' };
+}
+function bringToFront() {
+  if (model.parent !== scene) scene.attach(model);
+  const { p, msg } = frontTarget();
+  model.position.copy(p);
+  setStatus(msg);
   placePanel();
 }
 function placePanel() {                                            // el uzanıp dokunabilsin diye yakın
@@ -1114,6 +1125,69 @@ function release(s) {
   settle(obj);
 }
 
+// --- Animasyon: kısa süreli geçişler ---
+const tweens = [];
+function tweenTo(list, ms = 450) {
+  tweens.length = 0;
+  tweens.push({ t0: performance.now(), ms, items: list.map(o => ({ obj: o.obj, p0: o.obj.position.clone(), p1: o.pos || null, s0: o.obj.scale.clone(), s1: o.scale || null })) });
+}
+function tickTweens(now) {
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const tw = tweens[i], k = Math.min(1, (now - tw.t0) / tw.ms), e = 1 - Math.pow(1 - k, 3);
+    for (const it of tw.items) {
+      if (sides.some(s => it.obj.parent === s.grabber)) continue;        // elle tutulana dokunma
+      if (it.p1) it.obj.position.lerpVectors(it.p0, it.p1, e);
+      if (it.s1) it.obj.scale.lerpVectors(it.s0, it.s1, e);
+    }
+    if (k >= 1) { tweens.splice(i, 1); dirty = true; }
+  }
+}
+// Gerçek boyuta döndür; istenirse (alkış) modeli ve ayrılmış parçaları önüne getir
+function resetSize(front) {
+  const ones = new THREE.Vector3(1, 1, 1);
+  let delta = null;
+  if (front) {
+    if (model.parent !== scene) scene.attach(model);
+    delta = frontTarget().p.sub(model.position);
+  }
+  const items = [{ obj: model, scale: ones, pos: delta ? model.position.clone().add(delta) : null }];
+  for (const p of parts) if (p.parent !== model)
+    items.push({ obj: p, scale: ones, pos: delta && p.parent === scene ? p.position.clone().add(delta) : null });
+  tweenTo(items);
+}
+
+// --- El hareketleri: alkış ve parmak şıklatma ---
+let clapHist = [], lastClap = 0, lastSnap = 0;
+function detectGestures(now) {
+  const [a, b] = sides;
+  // Alkış: iki avuç (açık) kısa sürede 25 cm'den fazla uzaklıktan 11 cm'nin altına gelir
+  if (S.gClap && a.tracked && b.tracked && a.palm && b.palm) {
+    const d = a.palm.distanceTo(b.palm);
+    clapHist.push({ t: now, d });
+    while (clapHist.length && now - clapHist[0].t > 450) clapHist.shift();
+    const free = !a.mode && !b.mode && !a.touching && !b.touching && !a.dragging && !b.dragging && !twoHand;
+    const open = a.curl > 0.09 && b.curl > 0.09;
+    if (d < 0.11 && free && open && now - lastClap > 1500 && clapHist.some(h => h.d > 0.25)) {
+      lastClap = now; clapHist.length = 0;
+      resetSize(true);
+      setStatus('Alkış: model gerçek boyuna döndü ve önüne geldi.');
+    }
+  } else clapHist.length = 0;
+  // Şıklatma: başparmak + orta parmak birleşir, sonra orta parmak hızla avuca iner
+  for (const s of sides) {
+    if (!S.gSnap || !s.tracked || s.mode || twoHand) { s.snapArm = 0; continue; }
+    if (s.tm < 0.022) { if (!s.snapArm) s.snapArm = now; }
+    else if (s.snapArm) {
+      if (s.tm > 0.04 && s.mp < 0.055 && now - s.snapArm < 1500 && now - lastSnap > 1200) {
+        lastSnap = now; s.noFistUntil = now + 600;
+        resetSize(false);
+        setStatus('Şıklatma: model gerçek boyuna döndü.');
+      }
+      if (s.tm > 0.04) { s.snapArm = 0; s.noFistUntil = Math.max(s.noFistUntil || 0, now + 400); }
+    }
+  }
+}
+
 const FINGERTIPS = ['index-finger-tip', 'middle-finger-tip', 'ring-finger-tip', 'pinky-finger-tip'];
 const FIST_CLOSE = 0.075, FIST_OPEN = 0.10;   // en uzak parmak ucunun avuç içine uzaklığı (metre); tek parmakla işaret etmek yumruk sayılmaz
 const _tip = new THREE.Vector3();
@@ -1173,6 +1247,9 @@ function updateSide(s) {
   const tp2 = new THREE.Vector3();
   for (const n of FINGERTIPS) curl = Math.max(curl, j[n].getWorldPosition(tp2).distanceTo(palm));
   s.curl = curl;
+  const now = performance.now();
+  const mid = j['middle-finger-tip'].getWorldPosition(new THREE.Vector3());
+  s.tm = a.distanceTo(mid); s.mp = mid.distanceTo(palm); s.palm = palm.clone();
   const gap = a.distanceTo(b);
   const pinchMid = a.clone().add(b).multiplyScalar(0.5);
 
@@ -1191,7 +1268,7 @@ function updateSide(s) {
   if (!s.mode) {
     setAnchor('pinch');
     if (!s.touching && !s.dragging) {
-      if (curl < FIST_CLOSE) { s.mode = 'fist'; s.active = true; setAnchor('palm'); begin(0.06); }       // avucu kapat
+      if (curl < FIST_CLOSE && !s.snapArm && now > (s.noFistUntil || 0)) { s.mode = 'fist'; s.active = true; setAnchor('palm'); begin(0.06); }       // avucu kapat
       else if (gap < 0.02) { s.mode = 'pinch'; s.active = true; begin(0.04); }                           // çimdik
     }
   } else {
@@ -1250,12 +1327,14 @@ renderer.setAnimationLoop((t, frame) => {
     }
     sides.forEach(updateSide);
     updateTwoHand();
+    detectGestures(performance.now());
     if (t - lastInfo > 1500) {                       // durum çubuğundaki sayıları nadiren yenile
       lastInfo = t;
       const k = JSON.stringify(S.planeInfo) + S.tableY;
       if (k !== lastInfoKey) { lastInfoKey = k; dirty = true; }
     }
   } else controls.update();
+  tickTweens(performance.now());
   if (dirty && (!S.inXR || t - lastDraw > 90)) { dirty = false; lastDraw = t; draw(); }   // VR'da en fazla ~11 kez/sn çiz
   renderer.render(scene, camera);
 });
@@ -1272,7 +1351,7 @@ renderer.setAnimationLoop((t, frame) => {
   if (last) openEntry(last);
 })();
 
-window.cad = { S, model, scene, planes, trySnap, sides, updateSide, updateTwoHand, startTwoHand, grab, release, panel, W, H, PANEL_W, PH, headMat, setHead: v => { headValid = v; }, findSurface, heightsAt, envCount, envAddSoup, parts: () => parts, regions: () => regions, uiMove, uiDown, uiUp, select, A, hit };
+window.cad = { detectGestures, tickTweens, resetSize, frontTarget, tweens, S, model, scene, planes, trySnap, sides, updateSide, updateTwoHand, startTwoHand, grab, release, panel, W, H, PANEL_W, PH, headMat, setHead: v => { headValid = v; }, findSurface, heightsAt, envCount, envAddSoup, parts: () => parts, regions: () => regions, uiMove, uiDown, uiUp, select, A, hit };
 // Test için: üçgen listesinden oda ağı ızgarası kur
 function envAddSoup(verts, indices, matrix) { const it = gridJob(verts, indices, matrix); let r; while (!(r = it.next()).done); envMeshes.set({}, { grid: r.value, job: null, matrix, t: 0, key: '', stale: false, changedAt: 0, viz: null, vizT: -2 }); }
 </script>
